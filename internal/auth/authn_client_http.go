@@ -22,6 +22,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/alexbrainman/sspi"
 	spnego "github.com/alexbrainman/sspi/negotiate"
 	"github.com/alexbrainman/sspi/ntlm"
@@ -221,7 +222,10 @@ func (c *spnegoCBTContext) step(token []byte) (done bool, out []byte, err error)
 	default:
 		return false, nil, ret
 	}
-	return done, out[:outBuf[0].BufferSize], nil
+	if out, err = sspiToken(out, outBuf[0].BufferSize); err != nil {
+		return false, nil, err
+	}
+	return done, out, nil
 }
 
 func (c *spnegoCBTContext) Release() error {
@@ -327,7 +331,15 @@ func newNTLMCBTContext(creds *sspi.Credentials, cbt []byte) (*ntlmCBTContext, []
 		c.Release()
 		return nil, nil, fmt.Errorf("NTLM negotiate failed: %w", ret)
 	}
-	return &ntlmCBTContext{sctxt: c, cbt: cbt}, outBuf[0].Bytes(), nil
+	token, err := sspiToken(buf, outBuf[0].BufferSize)
+	if err == nil && len(token) == 0 {
+		err = errors.New("NTLM negotiate produced no token")
+	}
+	if err != nil {
+		c.Release()
+		return nil, nil, err
+	}
+	return &ntlmCBTContext{sctxt: c, cbt: cbt}, token, nil
 }
 
 // Update processes the server NTLM challenge and produces the AUTHENTICATE
@@ -356,20 +368,24 @@ func (c *ntlmCBTContext) Update(challenge []byte) (bool, []byte, error) {
 		Buffers:      &outBuf[0],
 	}
 
-	ret := c.sctxt.Update(nil, outBufs, inBufs)
-	switch ret {
+	var done bool
+	switch ret := c.sctxt.Update(nil, outBufs, inBufs); ret {
 	case sspi.SEC_E_OK:
-		return true, outBuf[0].Bytes(), nil
+		done = true
 	case sspi.SEC_I_CONTINUE_NEEDED:
-		return false, outBuf[0].Bytes(), nil
 	case sspi.SEC_I_COMPLETE_NEEDED, sspi.SEC_I_COMPLETE_AND_CONTINUE:
 		if r := sspi.CompleteAuthToken(c.sctxt.Handle, outBufs); r != sspi.SEC_E_OK {
 			return false, nil, r
 		}
-		return ret == sspi.SEC_I_COMPLETE_NEEDED, outBuf[0].Bytes(), nil
+		done = ret == sspi.SEC_I_COMPLETE_NEEDED
 	default:
 		return false, nil, fmt.Errorf("NTLM authenticate failed: %w", ret)
 	}
+	token, err := sspiToken(buf, outBuf[0].BufferSize)
+	if err != nil {
+		return false, nil, err
+	}
+	return done, token, nil
 }
 
 func (c *ntlmCBTContext) Release() error {
@@ -531,6 +547,9 @@ func NewNegotiateTransport(spn string, cfg ClientConfig) (*ClientTransport, erro
 		}
 		allowedHosts[h] = true
 	}
+	// Credentials never go to an unrestricted set of hosts: a nil or empty
+	// allow-list here would let any redirect target receive them.
+	contract.Invariant(len(allowedHosts) > 0, "outbound credentials would be sent to any host")
 	ntlmFallback, base := cfg.NTLMFallback, cfg.Base
 	creds, err := spnego.AcquireCurrentUserCredentials()
 	if err != nil {
@@ -569,7 +588,22 @@ func NewNegotiateTransport(spn string, cfg ClientConfig) (*ClientTransport, erro
 		// the underlying TCP connection.
 		ct.serialize = true
 	}
+	ct.checkInvariant()
 	return ct, nil
+}
+
+// checkInvariant checks what every transport NewNegotiateTransport builds
+// keeps for its whole life.
+func (t *ClientTransport) checkInvariant() {
+	contract.Invariant(t.base != nil && t.provider != nil && t.creds != nil, "transport is missing its base, provider or credentials")
+	contract.Invariant(len(t.allowedHosts) > 0, "transport has no host allow-list")
+	// The fallback, the certificate it binds to, the transport that does not
+	// record certificates, and the serialisation that keeps one handshake at
+	// a time on capture all come together or not at all.
+	fallback := t.fallbackProvider != nil
+	contract.Invariant(fallback == (t.fallbackCreds != nil) && fallback == (t.capture != nil) &&
+		fallback == (t.plainBase != nil) && fallback == t.serialize,
+		"transport fallback state is only partly configured")
 }
 
 // Close releases the Windows SSPI credentials held by the transport.
@@ -595,7 +629,22 @@ func (t *ClientTransport) Close() error {
 // through the base transport as it stands, with no handshake and no
 // credentials - the same thing http.Client does with the Authorization header
 // on a cross-host redirect.
-func (t *ClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *ClientTransport) RoundTrip(req *http.Request) (resp *http.Response, err error) {
+	if req == nil || req.URL == nil {
+		closeBody(req)
+		return nil, errors.New("gwim: RoundTrip needs a request with a URL")
+	}
+	// RoundTrip runs on the caller's goroutine, so a contract violation
+	// below would take the caller down with it. Report it as the error of
+	// this request instead.
+	defer func() {
+		if v := contract.AsViolation(recover()); v != nil {
+			if resp != nil {
+				drainAndClose(resp)
+			}
+			resp, err = nil, v
+		}
+	}()
 	if !t.mayAuthenticate(req.URL) {
 		debugf("not authenticating request to %q: outside the allowed hosts or scheme for %q", req.URL, t.target)
 		if t.plainBase != nil {
@@ -615,7 +664,7 @@ func (t *ClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	debugf("primary: starting %s handshake for %q", t.provider.Scheme(), t.target)
-	resp, err := t.runHandshake(req, t.provider, t.verifyMutual, false)
+	resp, err = t.runHandshake(req, t.provider, t.verifyMutual, false)
 	if err != nil {
 		return nil, err
 	}
@@ -632,6 +681,15 @@ func (t *ClientTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // bodyConsumed signals that the original request body has already been sent
 // on a previous attempt and must be replayed via GetBody from the first leg.
 func (t *ClientTransport) runHandshake(req *http.Request, provider clientSecurityProvider, verifyMutual, bodyConsumed bool) (*http.Response, error) {
+	contract.Require(provider != nil, "runHandshake needs a provider")
+	resp, err := t.handshake(req, provider, verifyMutual, bodyConsumed)
+	// The RoundTripper contract: exactly one of a response and an error.
+	contract.Ensure((resp == nil) != (err == nil), "handshake returned both or neither of a response and an error")
+	return resp, err
+}
+
+// handshake is the unchecked body of runHandshake.
+func (t *ClientTransport) handshake(req *http.Request, provider clientSecurityProvider, verifyMutual, bodyConsumed bool) (*http.Response, error) {
 	scheme := provider.Scheme()
 	var (
 		secCtx clientSecurityContext
@@ -644,16 +702,24 @@ func (t *ClientTransport) runHandshake(req *http.Request, provider clientSecurit
 			return nil, err
 		}
 	} else {
-		if secCtx, token, err = provider.NewContext(); err != nil {
+		if secCtx, token, err = provider.NewContext(); err == nil && len(token) == 0 {
+			// Without a token the first leg would go out with no
+			// Authorization header at all: unauthenticated, not failed.
+			_ = secCtx.Release()
+			err = errors.New("the security context produced no initial token")
+		}
+		if err != nil {
 			closeBody(req)
 			return nil, fmt.Errorf("failed to start %s context for %q: %w", scheme, t.target, err)
 		}
 		debugf("handshake(%s): initial token %s", scheme, tokenKind(token))
 	}
+	contract.Invariant(secCtx != nil, "handshake started without a security context")
 	defer secCtx.Release() //nolint:errcheck
 
 	for leg := 0; leg < maxClientAuthLegs; leg++ {
 		if resp == nil {
+			contract.Invariant(len(token) > 0, "handshake leg about to be sent without a token")
 			attempt, err := clientAuthAttempt(req, scheme, token, leg, bodyConsumed)
 			if err != nil {
 				closeBody(req)
@@ -755,6 +821,10 @@ func (t *ClientTransport) sendBoundFirstLeg(req *http.Request, provider clientSe
 	}
 
 	secCtx, token, err := provider.NewContext()
+	if err == nil && len(token) == 0 {
+		_ = secCtx.Release()
+		err = errors.New("the security context produced no initial token")
+	}
 	if err != nil {
 		closeBody(req)
 		return nil, nil, fmt.Errorf("failed to start %s context for %q: %w", scheme, t.target, err)
@@ -798,6 +868,10 @@ func (t *ClientTransport) sendBoundFirstLeg(req *http.Request, provider clientSe
 		}
 		debugf("handshake(%s): binding first token to its connection (%d bytes of channel bindings)", scheme, len(cbt))
 		c, token, err := bp.NewBoundContext(cbt)
+		if err == nil && len(token) == 0 {
+			_ = c.Release()
+			err = errors.New("the bound security context produced no initial token")
+		}
 		if err != nil {
 			fail(err)
 			return
@@ -824,6 +898,7 @@ func (t *ClientTransport) sendBoundFirstLeg(req *http.Request, provider clientSe
 	if !bound {
 		debugf("handshake(%s): base transport reported no connection - the first token went out unbound", scheme)
 	}
+	contract.Ensure(secCtx != nil, "first leg answered without a security context to continue it")
 	// The response body is read under ctx; release it once the body is done.
 	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
 	return secCtx, resp, nil
@@ -899,7 +974,7 @@ func drainAndClose(resp *http.Response) {
 // closeBody satisfies the RoundTripper contract, which requires the request
 // body to be closed on every path that does not hand it to the base transport.
 func closeBody(req *http.Request) {
-	if req.Body != nil {
+	if req != nil && req.Body != nil {
 		_ = req.Body.Close()
 	}
 }

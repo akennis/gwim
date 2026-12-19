@@ -121,6 +121,9 @@ func (c *lockedNtlmContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
 		return sspi.SEC_E_LOGON_DENIED
 	}
 	c.next++
+	if c.results[c.next-1] == sspi.SEC_I_CONTINUE_NEEDED {
+		outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
+	}
 	return c.results[c.next-1]
 }
 

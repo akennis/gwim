@@ -26,3 +26,6 @@ jobs:
 
     - name: Test
       run: go test -v ./...
+
+    - name: Test with expensive contract checks
+      run: go test -tags gwim_contracts ./...

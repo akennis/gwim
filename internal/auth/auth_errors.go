@@ -32,6 +32,11 @@ type AuthErrorHandlers struct {
 	OnLdapConnectionError AuthErrorHandler
 	// OnLdapLookupError is called when an error occurs during an LDAP search or lookup.
 	OnLdapLookupError AuthErrorHandler
+	// OnInternalError is called when the middleware catches itself breaking
+	// one of its own internal invariants - a bug in this library, not a
+	// problem with the request. The request is refused and never reaches the
+	// next handler; err is a *contract.Violation that says which check failed.
+	OnInternalError AuthErrorHandler
 }
 
 // DefaultAuthErrorHandlers returns the default authentication options with hardcoded behaviors.
@@ -60,6 +65,9 @@ func DefaultAuthErrorHandlers() AuthErrorHandlers {
 		},
 		OnLdapLookupError: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "LDAP group lookup problem, defaulting to not authorized", http.StatusInternalServerError)
+		},
+		OnInternalError: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		},
 	}
 }
@@ -92,6 +100,9 @@ func (o *AuthErrorHandlers) ApplyGeneralError() {
 	}
 	if o.OnLdapLookupError == nil {
 		o.OnLdapLookupError = o.OnGeneralError
+	}
+	if o.OnInternalError == nil {
+		o.OnInternalError = o.OnGeneralError
 	}
 }
 
@@ -159,4 +170,12 @@ func (o AuthErrorHandlers) GetOnLdapLookupError() AuthErrorHandler {
 		return o.OnLdapLookupError
 	}
 	return defaultHandlers.OnLdapLookupError
+}
+
+// GetOnInternalError returns the OnInternalError handler or the default.
+func (o AuthErrorHandlers) GetOnInternalError() AuthErrorHandler {
+	if o.OnInternalError != nil {
+		return o.OnInternalError
+	}
+	return defaultHandlers.OnInternalError
 }

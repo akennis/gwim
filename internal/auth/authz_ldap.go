@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/go-ldap/ldap/v3"
 )
 
@@ -131,6 +132,15 @@ func extraUserAttributes(names []string) []string {
 		seen[key] = true
 		out = append(out, name)
 	}
+	if contract.Expensive {
+		once := make(map[string]bool, len(out))
+		for _, name := range out {
+			key := strings.ToLower(name)
+			contract.Ensuref(name != "" && name == strings.TrimSpace(name), "attribute name %q is blank or untrimmed", name)
+			contract.Ensuref(key != "distinguishedname" && !once[key], "attribute %q requested twice", name)
+			once[key] = true
+		}
+	}
 	return out
 }
 
@@ -201,6 +211,9 @@ func connect(l LdapServerInfo) (ldapClient, error) {
 // the certificate using the hash of its own signature algorithm, except that
 // MD5 and SHA-1 are replaced by SHA-256.
 func createChannelBindings(cert *x509.Certificate) ([]byte, error) {
+	if cert == nil || len(cert.Raw) == 0 {
+		return nil, errors.New("gwim: channel bindings need a parsed certificate with its DER encoding")
+	}
 	var digest []byte
 	switch cert.SignatureAlgorithm {
 	case x509.SHA384WithRSA, x509.ECDSAWithSHA384, x509.SHA384WithRSAPSS:
@@ -225,10 +238,36 @@ func createChannelBindings(cert *x509.Certificate) ([]byte, error) {
 		return nil, fmt.Errorf("failed to write GSS channel bindings header: %w", err)
 	}
 	buf.Write(appData)
-	return buf.Bytes(), nil
+	out := buf.Bytes()
+
+	// RFC 5929 hashes are SHA-256, -384 or -512, and the structure is the
+	// fixed header followed directly by the application data it points at.
+	contract.Ensuref(len(digest) == sha256.Size || len(digest) == sha512.Size384 || len(digest) == sha512.Size,
+		"tls-server-end-point digest is %d bytes", len(digest))
+	contract.Ensuref(len(out) == int(hdr.ApplicationDataOffset)+len(appData),
+		"channel bindings are %d bytes, want header %d + data %d", len(out), hdr.ApplicationDataOffset, len(appData))
+	contract.Ensure(bytes.Equal(out[hdr.ApplicationDataOffset:], appData), "channel bindings data is not where the header says")
+	return out, nil
 }
 
 func getUserDirectory(ctx context.Context, ldapServiceConn ldapClient, info LdapServerInfo, username string) (userDirectory, error) {
+	contract.Require(ldapServiceConn != nil, "getUserDirectory needs a connection")
+	contract.Require(username != "", "getUserDirectory needs a username")
+	dir, err := searchUserDirectory(ctx, ldapServiceConn, info, username)
+	// Success always reports both, empty rather than nil, so a caller can
+	// tell "looked up, nothing found" from "never looked up".
+	contract.Ensure(err != nil || (dir.groups != nil && dir.attributes != nil), "successful lookup returned a nil group set or attribute map")
+	contract.Ensure(err == nil || (dir.groups == nil && dir.attributes == nil), "failed lookup returned directory data")
+	if contract.Expensive && err == nil {
+		for key := range dir.attributes {
+			contract.Ensuref(key == strings.ToLower(key), "attribute key %q is not lower-cased", key)
+		}
+	}
+	return dir, err
+}
+
+// searchUserDirectory is the unchecked body of getUserDirectory.
+func searchUserDirectory(ctx context.Context, ldapServiceConn ldapClient, info LdapServerInfo, username string) (userDirectory, error) {
 	ldapUsersDN := info.UsersDN
 
 	// First, get the user's distinguished name (DN), plus any additional
@@ -394,6 +433,11 @@ func domainSet(names []string) map[string]bool {
 	if len(set) == 0 {
 		return nil
 	}
+	if contract.Expensive {
+		for n := range set {
+			contract.Ensuref(n != "" && n == strings.ToLower(strings.TrimSpace(n)), "domain %q is not normalised", n)
+		}
+	}
 	return set
 }
 
@@ -522,12 +566,16 @@ func (g *GroupLookup) Close() error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.closed = true
-	return g.pool.Close()
+	err := g.pool.Close()
+	// put holds mu too, so nothing can refill the pool after the drain.
+	contract.Ensuref(len(g.pool) == 0, "%d connections left in the pool after Close", len(g.pool))
+	return err
 }
 
 // put returns conn to the pool, closing it instead when the pool has already
 // been closed or is already full.
 func (g *GroupLookup) put(conn ldapClient, createdAt time.Time) {
+	contract.Require(conn != nil, "put needs a connection")
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed {
@@ -571,6 +619,20 @@ func (g *GroupLookup) put(conn ldapClient, createdAt time.Time) {
 //
 // Every error wraps ErrLDAPConnection or ErrLDAPLookup, or is ctx.Err().
 func (g *GroupLookup) directory(ctx context.Context, domain, username string) (userDirectory, error) {
+	contract.Require(username != "", "directory needs a username")
+	contract.Require(domain == strings.ToLower(domain), "directory needs a lower-cased domain")
+	dir, err := g.pooledDirectory(ctx, domain, username)
+	if err != nil {
+		contract.Ensuref(errors.Is(err, ErrLDAPConnection) || errors.Is(err, ErrLDAPLookup) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded),
+			"directory returned an unclassified error: %v", err)
+	}
+	contract.Ensure(err != nil || dir.groups != nil, "successful directory lookup returned a nil group set")
+	return dir, err
+}
+
+// pooledDirectory is the unchecked body of directory.
+func (g *GroupLookup) pooledDirectory(ctx context.Context, domain, username string) (dir userDirectory, err error) {
 	if domain != "" {
 		g.domMu.Lock()
 		known := g.domains
@@ -617,6 +679,7 @@ func (g *GroupLookup) directory(ctx context.Context, domain, username string) (u
 		if err != nil {
 			return userDirectory{}, fmt.Errorf("%w: %w", ErrLDAPConnection, err)
 		}
+		contract.Ensure(conn != nil, "LDAP connector returned neither a connection nor an error")
 		createdAt = time.Now()
 	}
 
@@ -633,7 +696,7 @@ func (g *GroupLookup) directory(ctx context.Context, domain, username string) (u
 		return getUserDirectory(ctx, conn, g.info, username)
 	}
 
-	dir, err := lookup(conn)
+	dir, err = lookup(conn)
 	if err != nil && fromPool && !errors.Is(err, ErrUserNotFound) {
 		// The pooled connection may be stale — close it and retry once with a
 		// freshly dialed connection.
@@ -649,6 +712,7 @@ func (g *GroupLookup) directory(ctx context.Context, domain, username string) (u
 			// dial failure that followed it.
 			return userDirectory{}, fmt.Errorf("%w: %w", ErrLDAPConnection, errors.Join(firstErr, err))
 		}
+		contract.Ensure(conn != nil, "LDAP connector returned neither a connection nor an error")
 		createdAt = time.Now()
 
 		dir, err = lookup(conn)
@@ -711,6 +775,15 @@ func foreignDomainError(domain, username string) error {
 // group searches — so a burst of abandoned calls does not pile unbounded
 // connections onto the directory.
 func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, error) {
+	contract.Require(ctx != nil, "Groups needs a context")
+	groups, err := g.groups(ctx, username)
+	contract.Ensure(err != nil || groups != nil, "Groups succeeded with a nil group set")
+	contract.Ensure(err == nil || groups == nil, "Groups failed but returned groups")
+	return groups, err
+}
+
+// groups is the unchecked body of Groups.
+func (g *GroupLookup) groups(ctx context.Context, username string) ([]string, error) {
 	domain, username := SplitPrincipal(username)
 	if username == "" {
 		return nil, fmt.Errorf("%w: empty username", ErrUserNotFound)
@@ -726,13 +799,25 @@ func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, er
 	// Buffered so an abandoned lookup never blocks its goroutine forever.
 	done := make(chan lookup, 1)
 	go func() {
-		dir, err := g.directory(ctx, domain, username)
-		done <- lookup{dir, err}
+		var res lookup
+		defer func() {
+			// This goroutine belongs to no request, so nothing above it would
+			// recover a contract violation: it would end the whole process.
+			// Report it instead as a failed lookup - membership unknown.
+			if v := contract.AsViolation(recover()); v != nil {
+				res = lookup{err: fmt.Errorf("%w: %w", ErrLDAPLookup, v)}
+			}
+			done <- res
+		}()
+		res.dir, res.err = g.directory(ctx, domain, username)
 	}()
 
 	select {
 	case r := <-done:
-		return r.dir.groups, r.err
+		if r.err != nil {
+			return nil, r.err
+		}
+		return r.dir.groups, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -748,66 +833,91 @@ func (g *GroupLookup) Groups(ctx context.Context, username string) ([]string, er
 // is handled as unknown to it.
 func (g *GroupLookup) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// If the enriched values are already in the context, do nothing. When
-		// attributes are configured, both must be present to skip: a resumed
-		// session that restored only groups still needs the attribute lookup.
-		_, haveGroups := r.Context().Value(ContextKeyUserGroups).([]string)
-		_, haveAttrs := r.Context().Value(ContextKeyUserAttributes).(map[string][]string)
-		if haveGroups && (haveAttrs || len(g.info.UserAttributes) == 0) {
-			next.ServeHTTP(w, r)
-			return
+		if enriched := guardStep(w, r, g.opts, g.enrich); enriched != nil {
+			next.ServeHTTP(w, enriched)
 		}
-
-		username, ok := r.Context().Value(ContextKeyUsername).(string)
-		if !ok || username == "" {
-			// This should not happen if SPNEGOMiddleware is working, but we check for safety.
-			g.opts.GetOnUnauthorized()(w, r, fmt.Errorf("user not found in context"))
-			return
-		}
-
-		// The domain authentication recorded keeps a user of another domain
-		// from being matched to a same-named account here. Without it that
-		// check cannot be made, so the request is refused rather than looked
-		// up by bare account name: fail closed. A resumed session must
-		// restore the domain with the username (gwim.SetIdentity).
-		domain, _ := r.Context().Value(ContextKeyUserDomain).(string)
-		if domain == "" {
-			g.opts.GetOnUnauthorized()(w, r, fmt.Errorf("user %q has no recorded domain; restore sessions with SetIdentity", username))
-			return
-		}
-		dir, err := g.directory(r.Context(), strings.ToLower(domain), username)
-		switch {
-		case err == nil:
-		case errors.Is(err, ErrUserNotFound):
-			// A deleted or disabled account is not a server error. When asked
-			// to, refuse it outright - for applications that treat every
-			// authenticated user as authorized.
-			if g.info.RejectUnknownUsers {
-				g.opts.GetOnUserNotFound()(w, r, err)
-				return
-			}
-			// Otherwise an account the directory does not know has no
-			// memberships: let it through with an empty set so authorization
-			// downstream denies it.
-			dir = userDirectory{groups: []string{}, attributes: map[string][]string{}}
-		case errors.Is(err, ErrLDAPConnection):
-			g.opts.GetOnLdapConnectionError()(w, r, err)
-			return
-		default:
-			g.opts.GetOnLdapLookupError()(w, r, err)
-			return
-		}
-
-		ctx := context.WithValue(r.Context(), ContextKeyUserGroups, dir.groups)
-		if len(g.info.UserAttributes) > 0 {
-			attrs := dir.attributes
-			if attrs == nil {
-				attrs = map[string][]string{}
-			}
-			ctx = context.WithValue(ctx, ContextKeyUserAttributes, attrs)
-		}
-		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// enrich is the work of Middleware on one request: it returns the request to
+// hand on, carrying the groups and any configured attributes, or nil when it
+// has refused the request itself.
+func (g *GroupLookup) enrich(w http.ResponseWriter, r *http.Request) (out *http.Request) {
+	defer func() {
+		if out == nil {
+			return
+		}
+		// Whatever goes on carries a group set and, when attributes are
+		// configured, an attribute map: "LDAP ran" must always be visible.
+		_, haveGroups := out.Context().Value(ContextKeyUserGroups).([]string)
+		contract.Ensure(haveGroups, "request handed on without a group set")
+		if len(g.info.UserAttributes) > 0 {
+			_, haveAttrs := out.Context().Value(ContextKeyUserAttributes).(map[string][]string)
+			contract.Ensure(haveAttrs, "request handed on without the configured attributes")
+		}
+	}()
+
+	// If the enriched values are already in the context, do nothing. When
+	// attributes are configured, both must be present to skip: a resumed
+	// session that restored only groups still needs the attribute lookup.
+	_, haveGroups := r.Context().Value(ContextKeyUserGroups).([]string)
+	_, haveAttrs := r.Context().Value(ContextKeyUserAttributes).(map[string][]string)
+	if haveGroups && (haveAttrs || len(g.info.UserAttributes) == 0) {
+		return r
+	}
+
+	username, ok := r.Context().Value(ContextKeyUsername).(string)
+	if !ok || username == "" {
+		// This should not happen if SPNEGOMiddleware is working, but we check for safety.
+		g.opts.GetOnUnauthorized()(w, r, fmt.Errorf("user not found in context"))
+		return nil
+	}
+
+	// The domain authentication recorded keeps a user of another domain
+	// from being matched to a same-named account here. Without it that
+	// check cannot be made, so the request is refused rather than looked
+	// up by bare account name: fail closed. A resumed session must
+	// restore the domain with the username (gwim.SetIdentity).
+	domain, _ := r.Context().Value(ContextKeyUserDomain).(string)
+	if domain == "" {
+		g.opts.GetOnUnauthorized()(w, r, fmt.Errorf("user %q has no recorded domain; restore sessions with SetIdentity", username))
+		return nil
+	}
+	dir, err := g.directory(r.Context(), strings.ToLower(domain), username)
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrUserNotFound):
+		// A deleted or disabled account is not a server error. When asked
+		// to, refuse it outright - for applications that treat every
+		// authenticated user as authorized.
+		if g.info.RejectUnknownUsers {
+			g.opts.GetOnUserNotFound()(w, r, err)
+			return nil
+		}
+		// Otherwise an account the directory does not know has no
+		// memberships: let it through with an empty set so authorization
+		// downstream denies it.
+		dir = userDirectory{groups: []string{}, attributes: map[string][]string{}}
+	case errors.Is(err, ErrLDAPConnection):
+		g.opts.GetOnLdapConnectionError()(w, r, err)
+		return nil
+	default:
+		g.opts.GetOnLdapLookupError()(w, r, err)
+		return nil
+	}
+	// A looked-up group set is never nil: empty means "no memberships",
+	// which downstream authorization must be able to tell from "not run".
+	contract.Invariant(dir.groups != nil, "looked-up group set is nil")
+
+	ctx := context.WithValue(r.Context(), ContextKeyUserGroups, dir.groups)
+	if len(g.info.UserAttributes) > 0 {
+		attrs := dir.attributes
+		if attrs == nil {
+			attrs = map[string][]string{}
+		}
+		ctx = context.WithValue(ctx, ContextKeyUserAttributes, attrs)
+	}
+	return r.WithContext(ctx)
 }
 
 // LdapGroupProvider returns the group-injecting middleware described on

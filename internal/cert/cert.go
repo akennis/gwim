@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/akennis/gwim/internal/contract"
 )
 
 // CertStore identifies which Windows certificate store to search.
@@ -26,6 +28,16 @@ const (
 	// StoreCurrentUser searches the CurrentUser certificate store.
 	StoreCurrentUser
 )
+
+// Validate reports an error for a CertStore that is not one of the defined
+// constants, rather than letting it fall back to the LocalMachine store.
+func (s CertStore) Validate() error {
+	switch s {
+	case StoreLocalMachine, StoreCurrentUser:
+		return nil
+	}
+	return fmt.Errorf("cert: unknown certificate store %d", int(s))
+}
 
 // CertificateSource holds a TLS certificate retrieved from the Windows store along
 // with the underlying store handles required to keep the private key signer valid.
@@ -93,12 +105,38 @@ type certCloser struct {
 	mu      *sync.Mutex
 	retired *[]*CertificateSource
 	wg      *sync.WaitGroup
+	// closed, guarded by mu, is set by the first Close. Every source is
+	// closed exactly once - a second Close would free the Windows handles
+	// again - and no refresh starts after it.
+	closed bool
+}
+
+// startRefresh registers a background refresh with the closer and reports
+// whether it may run. It is false once Close has begun, so a refresh can
+// never add itself to wg while Close waits on it, nor publish a source
+// after Close has released them all.
+func (c *certCloser) startRefresh() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return false
+	}
+	c.wg.Add(1)
+	return true
 }
 
 func (c *certCloser) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	c.mu.Unlock()
+
 	// Block until all in-flight background refresh goroutines have finished.
 	// Without this, a goroutine that completes its fetch after Close returns
-	// would store a new CertificateSource into cached via cached.Swap, and
+	// would publish a new CertificateSource into cached, and
 	// that source would never be closed, leaking the Windows store handle.
 	c.wg.Wait()
 
@@ -147,6 +185,9 @@ func (c *certCloser) Close() error {
 // the refresh-pending path perform only atomic loads — no mutex is ever held
 // on the request path.
 func GetCertificateFunc(subject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error) {
+	if err := validateRefresh(refreshThreshold, retryInterval); err != nil {
+		return nil, nil, err
+	}
 	return newCertificateFunc(subject, store, refreshThreshold, retryInterval, &win32CertStoreBackend{})
 }
 
@@ -154,7 +195,24 @@ func GetCertificateFunc(subject string, store CertStore, refreshThreshold, retry
 // described on GetWin32CertExact, used for the initial fetch and for every
 // background refresh.
 func GetCertificateFuncExact(subject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error) {
+	if err := validateRefresh(refreshThreshold, retryInterval); err != nil {
+		return nil, nil, err
+	}
 	return newCertificateFunc(subject, store, refreshThreshold, retryInterval, &win32CertStoreBackend{exact: true})
+}
+
+// validateRefresh checks the refresh timing a caller passes to
+// GetCertificateFunc. A negative threshold would keep serving a certificate
+// past its expiry without ever refreshing it, and a retry interval that is
+// not positive would start a refresh on every handshake inside the window.
+func validateRefresh(refreshThreshold, retryInterval time.Duration) error {
+	if refreshThreshold < 0 {
+		return fmt.Errorf("cert: refresh threshold must not be negative, got %v", refreshThreshold)
+	}
+	if retryInterval <= 0 {
+		return fmt.Errorf("cert: retry interval must be positive, got %v", retryInterval)
+	}
+	return nil
 }
 
 // newCertificateFunc is the testable core of GetCertificateFunc. It accepts a
@@ -163,9 +221,16 @@ func newCertificateFunc(subject string, store CertStore, refreshThreshold, retry
 	// Eagerly fetch the certificate now so that configuration errors (wrong
 	// subject, missing cert, validation failure) are surfaced at startup rather
 	// than on the first TLS handshake.
+	contract.Require(backend != nil, "newCertificateFunc needs a backend")
 	initial, err := backend.GetCertificate(subject, store)
 	if err != nil {
 		return nil, nil, err
+	}
+	if initial == nil || len(initial.Certificate.Certificate) == 0 {
+		if initial != nil {
+			initial.Close()
+		}
+		return nil, nil, fmt.Errorf("cert: the store returned no certificate for %q", subject)
 	}
 	leaf, err := x509.ParseCertificate(initial.Certificate.Certificate[0])
 	if err != nil {
@@ -181,6 +246,37 @@ func newCertificateFunc(subject string, store CertStore, refreshThreshold, retry
 		refreshWg   sync.WaitGroup
 	)
 	cached.Store(&cachedCert{source: initial, expiry: leaf.NotAfter})
+	closer := &certCloser{cached: &cached, mu: &retiredMu, retired: &retired, wg: &refreshWg}
+
+	// publish puts fresh in service if it expires later than the certificate
+	// being served, and retires the one it replaces. Otherwise fresh is the
+	// same certificate found again - the renewal is not in the store yet -
+	// or an older one, and it is closed at once: keeping each of those until
+	// shutdown would hold another set of store handles every retryInterval.
+	//
+	// The served expiry therefore only ever moves forward. The swap is a
+	// compare-and-swap so that two overlapping refreshes cannot undo that.
+	publish := func(fresh *CertificateSource, expiry time.Time) {
+		next := &cachedCert{source: fresh, expiry: expiry}
+		for {
+			old := cached.Load()
+			contract.Invariant(old != nil, "certificate cache emptied after construction")
+			if !expiry.After(old.expiry) {
+				if fresh != old.source {
+					fresh.Close()
+				}
+				return
+			}
+			if cached.CompareAndSwap(old, next) {
+				// The old source is not closed here: in-flight TLS sessions may
+				// still hold its private key signer. Close releases it.
+				retiredMu.Lock()
+				retired = append(retired, old.source)
+				retiredMu.Unlock()
+				return
+			}
+		}
+	}
 
 	getCert := func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		c := cached.Load()
@@ -196,13 +292,23 @@ func newCertificateFunc(subject string, store CertStore, refreshThreshold, retry
 		// so a temporarily unavailable store does not cause a goroutine storm.
 		now := time.Now().UnixNano()
 		last := lastAttempt.Load()
-		if now-last >= retryInterval.Nanoseconds() && lastAttempt.CompareAndSwap(last, now) {
-			refreshWg.Add(1)
+		if now-last >= retryInterval.Nanoseconds() && lastAttempt.CompareAndSwap(last, now) && closer.startRefresh() {
 			go func() {
 				defer refreshWg.Done()
+				// This goroutine belongs to no request: a contract violation
+				// here would end the whole process. Treat it as a failed
+				// refresh - the cached certificate stays in service.
+				defer func() { _ = contract.AsViolation(recover()) }()
+
 				fresh, err := backend.GetCertificate(subject, store)
 				if err != nil {
 					// Keep serving the cached cert; the next interval will retry.
+					return
+				}
+				if fresh == nil || len(fresh.Certificate.Certificate) == 0 {
+					if fresh != nil {
+						fresh.Close()
+					}
 					return
 				}
 
@@ -215,15 +321,7 @@ func newCertificateFunc(subject string, store CertStore, refreshThreshold, retry
 					return
 				}
 
-				// Atomically publish the new cert. Swap captures the old source so
-				// it can be released on shutdown once all connections have drained.
-				// We do not close it here because in-flight TLS sessions may still
-				// hold a reference to its private key signer.
-				if old := cached.Swap(&cachedCert{source: fresh, expiry: freshLeaf.NotAfter}); old != nil {
-					retiredMu.Lock()
-					retired = append(retired, old.source)
-					retiredMu.Unlock()
-				}
+				publish(fresh, freshLeaf.NotAfter)
 			}()
 		}
 
@@ -234,5 +332,5 @@ func newCertificateFunc(subject string, store CertStore, refreshThreshold, retry
 		return nil, fmt.Errorf("cert: no certificate available for %q", subject)
 	}
 
-	return getCert, &certCloser{cached: &cached, mu: &retiredMu, retired: &retired, wg: &refreshWg}, nil
+	return getCert, closer, nil
 }

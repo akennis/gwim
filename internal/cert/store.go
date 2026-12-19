@@ -16,6 +16,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/google/certtostore"
 	"golang.org/x/sys/windows"
 )
@@ -77,6 +78,7 @@ func (s *win32CertStore) CertByCommonName(cn string) (*x509.Certificate, any, []
 // its names in the subject alternative name extension alone, nor look past the
 // first hit.
 func (s *win32CertStore) CertsMatching(match func(*x509.Certificate) bool) ([]storeCert, error) {
+	contract.Require(match != nil, "CertsMatching needs a match function")
 	storeName, err := windows.UTF16PtrFromString("MY")
 	if err != nil {
 		return nil, err
@@ -122,7 +124,10 @@ func (s *win32CertStore) CertsMatching(match func(*x509.Certificate) bool) ([]st
 }
 
 func (s *win32CertStore) CertKey(ctx any) (crypto.Signer, error) {
-	certCtx, _ := ctx.(*windows.CertContext)
+	certCtx, ok := ctx.(*windows.CertContext)
+	if !ok || certCtx == nil {
+		return nil, fmt.Errorf("no store context for the certificate (got %T)", ctx)
+	}
 	return s.wcs.CertKey(certCtx)
 }
 
@@ -200,6 +205,12 @@ func (b *win32CertStoreBackend) verify(leaf *x509.Certificate, opts x509.VerifyO
 // Windows certificate store identified by store, validates it, and returns a
 // CertificateSource. The caller must call Close on the returned source.
 func (b *win32CertStoreBackend) GetCertificate(subject string, store CertStore) (*CertificateSource, error) {
+	if err := store.Validate(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(subject) == "" {
+		return nil, fmt.Errorf("cert: a certificate subject is required")
+	}
 	fromCurrentUser := store == StoreCurrentUser
 	storeName := "LocalMachine"
 	if fromCurrentUser {
@@ -256,6 +267,12 @@ func (b *win32CertStoreBackend) getExact(wcs winCertStore, subject, storeName st
 	sort.SliceStable(found, func(i, j int) bool {
 		return found[i].leaf.NotAfter.After(found[j].leaf.NotAfter)
 	})
+	if contract.Expensive {
+		for i, c := range found {
+			contract.Invariant(c.leaf != nil && certMatchesSubject(c.leaf, subject), "store returned a certificate the match refused")
+			contract.Invariant(i == 0 || !c.leaf.NotAfter.After(found[i-1].leaf.NotAfter), "candidates are not ordered latest expiry first")
+		}
+	}
 
 	var firstErr error
 	for _, c := range found {
@@ -277,6 +294,10 @@ func (b *win32CertStoreBackend) getExact(wcs winCertStore, subject, storeName st
 // load validates leaf and pairs it with its private key. It never closes wcs:
 // on success the returned source owns it, on failure the caller decides.
 func (b *win32CertStoreBackend) load(wcs winCertStore, leaf *x509.Certificate, ctx any, subject, storeName string) (*CertificateSource, error) {
+	contract.Require(wcs != nil, "load needs the store the certificate came from")
+	if leaf == nil {
+		return nil, fmt.Errorf("certificate %q in %s: the store returned no certificate", subject, storeName)
+	}
 	// Validate the certificate: checks expiry, EKU (ServerAuth), and chain integrity.
 	// x509.Verify uses the Windows certificate verification API on Windows, which
 	// resolves and validates the full issuer chain from the system store.
@@ -289,6 +310,11 @@ func (b *win32CertStoreBackend) load(wcs winCertStore, leaf *x509.Certificate, c
 
 	// Build the DER-encoded chain for tls.Certificate: leaf + any intermediates.
 	// The root CA is excluded — clients are expected to have it in their trust store.
+	// What is served must be the certificate that was validated: a chain
+	// that does not start with it validated something else.
+	if len(chains) == 0 || len(chains[0]) == 0 || !chains[0][0].Equal(leaf) {
+		return nil, fmt.Errorf("certificate %q in %s: validation did not return a chain for this certificate", subject, storeName)
+	}
 	chain := chains[0]
 	// Exclude the root CA; for self-signed certs include at least the leaf.
 	rawLen := max(len(chain)-1, 1)
@@ -296,6 +322,7 @@ func (b *win32CertStoreBackend) load(wcs winCertStore, leaf *x509.Certificate, c
 	for i := range rawLen {
 		rawChain[i] = chain[i].Raw
 	}
+	contract.Ensure(len(rawChain) >= 1 && len(rawChain) <= len(chain), "served chain length out of range")
 
 	// NOTE: wcs and ctx are intentionally kept open. The signer returned by
 	// CertKey holds a reference to the Windows key provider, which requires

@@ -400,7 +400,7 @@ See [sec-win-server/main.go](examples/sec-win-server/main.go) for a full working
 
 - `GetWin32Cert(certSubject string, store CertStore) (*CertificateSource, error)` — Retrieves a TLS certificate from the Windows certificate store by Common Name. Use `CertStoreLocalMachine` or `CertStoreCurrentUser` for `store`. The certificate is validated before being returned: it must not be expired, must carry `ExtKeyUsageServerAuth`, and its full issuer chain must pass verification via the Windows CryptoAPI. The returned `CertificateSource.Certificate` is a `tls.Certificate` ready for use in `tls.Config.Certificates`. Call `Close()` on the source when it is no longer needed (e.g. on server shutdown) to release Windows store handles.
 
-- `GetCertificateFunc(certSubject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error)` — Like `GetWin32Cert` but returns a `tls.Config.GetCertificate` callback that transparently refreshes the certificate in the background when it is within `refreshThreshold` of expiry, enabling zero-downtime rotation. Pass `DefaultRefreshThreshold` and `DefaultRetryInterval` for standard values. Call `Close()` on the returned `io.Closer` after `http.Server.Shutdown` returns.
+- `GetCertificateFunc(certSubject string, store CertStore, refreshThreshold, retryInterval time.Duration) (func(*tls.ClientHelloInfo) (*tls.Certificate, error), io.Closer, error)` — Like `GetWin32Cert` but returns a `tls.Config.GetCertificate` callback that transparently refreshes the certificate in the background when it is within `refreshThreshold` of expiry, enabling zero-downtime rotation. Pass `DefaultRefreshThreshold` and `DefaultRetryInterval` for standard values; a negative threshold or a retry interval that is not positive is rejected. A refresh only replaces the certificate being served with one that expires later — finding the same certificate again, before the renewal is deployed, changes nothing and holds no extra store handles. Call `Close()` on the returned `io.Closer` after `http.Server.Shutdown` returns; calling it again does nothing, and no refresh starts after it.
 
 - `GetWin32CertExact(certSubject string, store CertStore) (*CertificateSource, error)` and `GetCertificateFuncExact(certSubject string, store CertStore, refreshThreshold, retryInterval time.Duration) (...)` — The same as the two functions above, but `certSubject` must be the certificate's common name or one of its DNS names, in full (case-insensitive). The whole store is examined, so a certificate with no subject that carries its names only as subject alternative names is found, and a certificate whose subject merely contains the name is ignored. When several certificates carry the name — a renewed one beside the one it replaces — the one expiring last that validates is used. **Prefer these.**
 
@@ -421,6 +421,7 @@ Both `WithSSPIErrorHandlers` and `WithLDAPErrorHandlers` accept an `AuthErrorHan
 | `OnUserNotFound` | `WithLDAPRejectUnknownUsers` is set and the directory does not know the user, or the account is disabled (default: `403 Forbidden`) |
 | `OnLdapConnectionError` | A connection to the LDAP server cannot be established |
 | `OnLdapLookupError` | An error occurs during an LDAP search or lookup |
+| `OnInternalError` | The middleware caught itself breaking one of its own internal invariants — a bug in `gwim`, not in the request. `err` is a `*gwim.ContractViolation` naming the check (default: `500 Internal Server Error`) |
 | `OnGeneralError` | Catch-all: fills in for any of the above handlers that is not explicitly set |
 
 If no options are provided, sensible defaults are used (plain-text HTTP error responses).
@@ -468,6 +469,28 @@ Authentication proves who the caller is, not that the account is still in good s
 ### Error handlers
 
 The `err` passed to an `AuthErrorHandler` can contain directory details such as user distinguished names and server addresses. Log it; do not send it to the client.
+
+## Runtime Contracts
+
+`gwim` states its correctness conditions in code, in the design-by-contract style: the preconditions each function demands, the postconditions it promises, and the invariants its state keeps. They live in `internal/contract`.
+
+- **Misuse of the public API is an ordinary error** wherever the function can return one — a nil option, an unknown `ChannelBindingMode` or `CertStore`, a negative LDAP connection TTL, a bad certificate refresh interval. Where it cannot, such as `ConfigureNTLM(nil)` or a context helper given a nil `*http.Request`, it panics with a `gwim:` message at the call, the way `net/http` treats a nil handler.
+- **Input from outside** — client tokens, what SSPI and the directory report — is validated with ordinary errors, never with contracts.
+- **Internal contracts are always on.** They are nil, length and flag checks, far cheaper than the SSPI and LDAP calls around them. A failed one is a bug in `gwim`, and it **fails closed**: the middleware answers with `OnInternalError` and the request never reaches your handler; a background certificate refresh is abandoned and the cached certificate stays in service; `LDAPProvider.Groups` returns an error wrapping `ErrLDAPLookup`; an outbound `RoundTrip` returns an error. A contract violation never crashes your process, and a panic in your own handler is never caught by `gwim`.
+- **Every authenticated request is checked on the way out** of the SSPI middleware: it must carry a non-empty, normalised username and a lower-cased domain that the allow-list admits. Each of these is checked on the way in as well; the postcondition is the backstop.
+
+Checks that cost real work — re-deriving a result to compare it with the one computed — are compiled in only with the `gwim_contracts` build tag. Run the test suite with it, and with the race detector:
+
+```powershell
+go test -tags gwim_contracts ./...
+go test -race -tags gwim_contracts ./...   # needs cgo and gcc
+```
+
+The parsers that read untrusted input have fuzz targets: `FuzzSplitPrincipal`, `FuzzClientAuthChallenge`, `FuzzDomainRootDN`, and `FuzzKerberosAuthnIdentity`, which drives the Kerberos middleware with arbitrary headers and principals and checks that only a whole, allowed identity is ever handed on.
+
+```powershell
+go test -tags gwim_contracts -run '^$' -fuzz '^FuzzKerberosAuthnIdentity$' -fuzztime 1m ./internal/auth
+```
 
 ## Integration Testing
 

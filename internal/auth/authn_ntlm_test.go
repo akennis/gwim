@@ -21,6 +21,7 @@ import (
 type mockNtlmServerContext struct {
 	username      string
 	updateErrs    []error
+	noChallenge   bool // continue without writing a CHALLENGE, as SSPI never should
 	updateIndex   int
 	releaseCalled bool
 	releases      int
@@ -37,8 +38,16 @@ func (m *mockNtlmServerContext) Update(outDesc, inDesc *sspi.SecBufferDesc) erro
 	}
 	err := m.updateErrs[m.updateIndex]
 	m.updateIndex++
+	if err == sspi.SEC_I_CONTINUE_NEEDED && !m.noChallenge && outDesc != nil && outDesc.Buffers != nil {
+		// Real NTLM always answers a NEGOTIATE with a CHALLENGE message.
+		outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
+	}
 	return err
 }
+
+// fakeNtlmChallenge stands in for the CHALLENGE message a continuing NTLM
+// leg produces; the mocks only report its length.
+const fakeNtlmChallenge = "NTLMSSP\x00\x02"
 
 func (m *mockNtlmServerContext) Release() error {
 	m.releaseCalled = true

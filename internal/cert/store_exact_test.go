@@ -251,8 +251,9 @@ func TestWin32CertStoreBackend_ExactFindsSANOnlyCertificate(t *testing.T) {
 		src.Close()
 		t.Error("an empty name matched a certificate that has no common name")
 	}
-	if store.closeCalls != 1 {
-		t.Errorf("store Close() called %d times, want 1", store.closeCalls)
+	// An empty name is refused before the store is opened at all.
+	if store.closeCalls != 0 {
+		t.Errorf("store Close() called %d times, want 0: the store should never have been opened", store.closeCalls)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 
 	iauth "github.com/akennis/gwim/internal/auth"
 	icert "github.com/akennis/gwim/internal/cert"
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/alexbrainman/sspi"
 )
 
@@ -39,6 +40,12 @@ type AuthErrorHandler = iauth.AuthErrorHandler
 // default for that category; set OnGeneralError as a single catch-all.
 type AuthErrorHandlers = iauth.AuthErrorHandlers
 
+// ContractViolation is the error AuthErrorHandlers.OnInternalError receives:
+// a precondition, postcondition or invariant of this library that did not
+// hold - a bug in gwim, not a problem with the request. The request it was
+// raised on has been refused. Recognise it with errors.As and report it.
+type ContractViolation = contract.Violation
+
 // --- Context helpers ---
 
 // User returns the authenticated username from the request context.
@@ -49,6 +56,7 @@ type AuthErrorHandlers = iauth.AuthErrorHandlers
 // authenticate, check UserDomain too before treating the name as one of your
 // own accounts.
 func User(r *http.Request) (string, bool) {
+	requireRequest(r, "User")
 	username, ok := r.Context().Value(iauth.ContextKeyUsername).(string)
 	if !ok || username == "" {
 		return "", false
@@ -64,6 +72,7 @@ func User(r *http.Request) (string, bool) {
 // An empty username is stored as-is; User(r) will return ("", false) for it
 // since empty strings are treated as "no authenticated user."
 func SetUser(r *http.Request, username string) *http.Request {
+	requireRequest(r, "SetUser")
 	username = iauth.NormalizeUsername(username)
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUsername, username)
 	return r.WithContext(ctx)
@@ -74,6 +83,7 @@ func SetUser(r *http.Request, username string) *http.Request {
 // domain ("corp"). The second return value is false if none was recorded -
 // for instance when a session was resumed with SetUser alone.
 func UserDomain(r *http.Request) (string, bool) {
+	requireRequest(r, "UserDomain")
 	domain, ok := r.Context().Value(iauth.ContextKeyUserDomain).(string)
 	if !ok || domain == "" {
 		return "", false
@@ -87,6 +97,7 @@ func UserDomain(r *http.Request) (string, bool) {
 // middleware can still tell a user of your domain from a same-named user of
 // another one.
 func SetUserDomain(r *http.Request, domain string) *http.Request {
+	requireRequest(r, "SetUserDomain")
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserDomain, strings.ToLower(domain))
 	return r.WithContext(ctx)
 }
@@ -110,6 +121,7 @@ func SetIdentity(r *http.Request, username, domain string) *http.Request {
 // After the LDAP middleware runs, it returns ([]string{}, true) for users
 // with no group memberships, distinguishing "no groups" from "LDAP didn't run."
 func UserGroups(r *http.Request) ([]string, bool) {
+	requireRequest(r, "UserGroups")
 	groups, ok := r.Context().Value(iauth.ContextKeyUserGroups).([]string)
 	if !ok {
 		return nil, false
@@ -120,6 +132,7 @@ func UserGroups(r *http.Request) ([]string, bool) {
 // SetUserGroups injects group memberships into the request context.
 // Use this to resume a session with cached groups without re-running LDAP.
 func SetUserGroups(r *http.Request, groups []string) *http.Request {
+	requireRequest(r, "SetUserGroups")
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserGroups, groups)
 	return r.WithContext(ctx)
 }
@@ -131,6 +144,7 @@ func SetUserGroups(r *http.Request, groups []string) *http.Request {
 // is true even when the map is empty, so "middleware ran" stays distinct from
 // "the user has no such attribute."
 func UserAttributes(r *http.Request) (map[string][]string, bool) {
+	requireRequest(r, "UserAttributes")
 	attrs, ok := r.Context().Value(iauth.ContextKeyUserAttributes).(map[string][]string)
 	if !ok {
 		return nil, false
@@ -167,8 +181,30 @@ func UserMail(r *http.Request) (string, bool) {
 // them together with the groups from SetUserGroups so a resumed request never
 // carries one without the other.
 func SetUserAttributes(r *http.Request, attrs map[string][]string) *http.Request {
+	requireRequest(r, "SetUserAttributes")
 	ctx := context.WithValue(r.Context(), iauth.ContextKeyUserAttributes, attrs)
 	return r.WithContext(ctx)
+}
+
+// requireRequest panics with a clear message when a context helper is handed
+// a nil request - a programming error, reported the way net/http reports a
+// nil handler, rather than as a nil dereference deep inside the helper.
+func requireRequest(r *http.Request, fn string) {
+	if r == nil {
+		panic("gwim: " + fn + " called with a nil *http.Request")
+	}
+}
+
+// applyOptions applies opts to cfg in order. A nil option is a programming
+// error that would otherwise panic on the call, so it is reported instead.
+func applyOptions[C any, O ~func(*C)](cfg *C, opts []O) error {
+	for i, o := range opts {
+		if o == nil {
+			return fmt.Errorf("gwim: option %d of %d is nil", i+1, len(opts))
+		}
+		o(cfg)
+	}
+	return nil
 }
 
 // --- SSPI Provider ---
@@ -271,8 +307,14 @@ type SSPIProvider struct {
 // surfaced at startup rather than on the first request.
 func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 	cfg := &sspiConfig{}
-	for _, o := range opts {
-		o(cfg)
+	if err := applyOptions(cfg, opts); err != nil {
+		return nil, err
+	}
+	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding}
+	// Checked before acquiring credentials, so this error path has nothing
+	// to release.
+	if err := srvOpts.Validate(); err != nil {
+		return nil, err
 	}
 
 	serverCreds, err := sspi.AcquireCredentials("", "Negotiate", sspi.SECPKG_CRED_INBOUND, nil)
@@ -281,7 +323,6 @@ func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 	}
 
 	var mw func(http.Handler) http.Handler
-	srvOpts := iauth.ServerAuthOptions{AllowedDomains: cfg.allowedDomains, ChannelBinding: cfg.channelBinding}
 	if cfg.useNTLM {
 		mw = iauth.NtlmAuthn(serverCreds, cfg.errHandlers, srvOpts)
 	} else {
@@ -306,6 +347,12 @@ func (p *SSPIProvider) Close() error {
 //	router.Use(sspiProvider.Middleware)
 //	handler := sspiProvider.Middleware(myHandler)
 func (p *SSPIProvider) Middleware(next http.Handler) http.Handler {
+	if p == nil || p.middleware == nil {
+		panic("gwim: SSPIProvider must be created with NewSSPIProvider")
+	}
+	if next == nil {
+		panic("gwim: SSPIProvider.Middleware called with a nil handler")
+	}
 	return p.middleware(next)
 }
 
@@ -488,6 +535,9 @@ type LDAPProvider struct {
 // Call this on server shutdown after the HTTP server has stopped accepting
 // new requests.
 func (p *LDAPProvider) Close() error {
+	if p == nil || p.lookup == nil {
+		return nil
+	}
 	return p.lookup.Close()
 }
 
@@ -499,8 +549,8 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 		ttl:        DefaultLdapTTL,
 		maxLookups: DefaultLdapMaxConcurrentLookups,
 	}
-	for _, o := range opts {
-		o(cfg)
+	if err := applyOptions(cfg, opts); err != nil {
+		return nil, err
 	}
 
 	if cfg.address == "" {
@@ -511,6 +561,15 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 	}
 	if cfg.spn == "" {
 		return nil, fmt.Errorf("gwim: LDAP service account SPN is required (use WithLDAPServiceAccountSPN)")
+	}
+	if cfg.ttl < 0 {
+		return nil, fmt.Errorf("gwim: LDAP connection TTL must not be negative, got %v (zero disables it)", cfg.ttl)
+	}
+	// WithLDAPTimeout replaces a value that is not positive with the default,
+	// so this guards the defaults themselves: the concurrency cap depends on
+	// every operation ending.
+	if cfg.timeout <= 0 {
+		return nil, fmt.Errorf("gwim: LDAP timeout must be positive, got %v", cfg.timeout)
 	}
 
 	ldapServerInfo := iauth.LdapServerInfo{
@@ -538,6 +597,12 @@ func NewLDAPProvider(opts ...LDAPOption) (*LDAPProvider, error) {
 //	router.Use(ldapProvider.Middleware)
 //	handler := ldapProvider.Middleware(myHandler)
 func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
+	if p == nil || p.lookup == nil {
+		panic("gwim: LDAPProvider must be created with NewLDAPProvider")
+	}
+	if next == nil {
+		panic("gwim: LDAPProvider.Middleware called with a nil handler")
+	}
 	return p.lookup.Middleware(next)
 }
 
@@ -568,6 +633,12 @@ func (p *LDAPProvider) Middleware(next http.Handler) http.Handler {
 // connection, or issuing another batch of group searches — so a burst of
 // abandoned calls does not pile unbounded connections onto the directory.
 func (p *LDAPProvider) Groups(ctx context.Context, username string) ([]string, error) {
+	if p == nil || p.lookup == nil {
+		return nil, fmt.Errorf("%w: LDAPProvider must be created with NewLDAPProvider", ErrLDAPConnection)
+	}
+	if ctx == nil {
+		return nil, fmt.Errorf("gwim: LDAPProvider.Groups called with a nil context")
+	}
 	return p.lookup.Groups(ctx, username)
 }
 
@@ -723,7 +794,10 @@ func ntlmCompatibleTransport() *http.Transport {
 // *bytes.Reader, *bytes.Buffer or *strings.Reader so that the body can be
 // replayed if the server requires more than one negotiation leg.
 func NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.RoundTripper, io.Closer, error) {
-	cfg := applyClientTransportOptions(opts)
+	cfg := &clientTransportConfig{}
+	if err := applyOptions(cfg, opts); err != nil {
+		return nil, nil, err
+	}
 
 	if cfg.base == nil && cfg.ntlmFallback {
 		cfg.base = ntlmCompatibleTransport()
@@ -739,14 +813,6 @@ func NewNegotiateTransport(spn string, opts ...ClientTransportOption) (http.Roun
 		return nil, nil, err
 	}
 	return transport, transport, nil
-}
-
-func applyClientTransportOptions(opts []ClientTransportOption) *clientTransportConfig {
-	cfg := &clientTransportConfig{}
-	for _, o := range opts {
-		o(cfg)
-	}
-	return cfg
 }
 
 // --- TLS certificate helpers ---
@@ -894,6 +960,9 @@ func ConfigureChannelBinding(server *http.Server) error {
 // enabled on the server: the challenge is still sent over it, and browsers
 // respond by repeating the request over HTTP/1.1.
 func ConfigureNTLM(server *http.Server) {
+	if server == nil {
+		panic("gwim: ConfigureNTLM called with a nil *http.Server")
+	}
 	connID := uint64(0)
 	existing := server.ConnContext
 	server.ConnContext = func(ctx context.Context, c net.Conn) context.Context {

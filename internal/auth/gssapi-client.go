@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/alexbrainman/sspi"
 	"github.com/alexbrainman/sspi/kerberos"
 )
@@ -59,6 +60,7 @@ func NewGSSAPIClient(state tls.ConnectionState) (*GSSAPIClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create channel bindings: %w", err)
 	}
+	contract.Ensure(len(cbt) > 0, "GSSAPI client built without channel bindings")
 	return &GSSAPIClient{channelBindings: cbt}, nil
 }
 
@@ -67,6 +69,11 @@ func NewGSSAPIClient(state tls.ConnectionState) (*GSSAPIClient, error) {
 // call and the server's reply afterwards. The process's credentials are
 // acquired on the first call and held until DeleteSecContext.
 func (c *GSSAPIClient) InitSecContext(target string, token []byte) ([]byte, bool, error) {
+	// A client not made by NewGSSAPIClient has no channel bindings, and its
+	// bind - which selects no security layer - would protect nothing.
+	if c == nil || len(c.channelBindings) == 0 {
+		return nil, false, errors.New("gwim: a GSSAPI client must be created with NewGSSAPIClient")
+	}
 	sspiFlags := uint32(sspi.ISC_REQ_INTEGRITY | sspi.ISC_REQ_CONFIDENTIALITY | sspi.ISC_REQ_MUTUAL_AUTH |
 		sspi.ISC_REQ_CONNECTION | sspi.ISC_REQ_REPLAY_DETECT | sspi.ISC_REQ_SEQUENCE_DETECT | sspi.ISC_REQ_EXTENDED_ERROR)
 

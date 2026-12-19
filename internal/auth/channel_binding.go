@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"sync/atomic"
 
+	"github.com/akennis/gwim/internal/contract"
 	"github.com/alexbrainman/sspi"
 )
 
@@ -63,6 +64,9 @@ func (h *ServerCertHolder) Load() *x509.Certificate { return h.leaf.Load() }
 // go unrecorded. And TLS session resumption is switched off: a resumed
 // handshake presents no certificate, so there would be nothing to record.
 func ConfigureServerCertCapture(server *http.Server) error {
+	if server == nil {
+		return fmt.Errorf("gwim: channel binding needs a non-nil *http.Server")
+	}
 	cfg := server.TLSConfig
 	if cfg == nil {
 		return fmt.Errorf("gwim: channel binding requires server.TLSConfig to be set first")
@@ -125,6 +129,7 @@ func ConfigureServerCertCapture(server *http.Server) error {
 
 // acceptFlags returns the AcceptSecurityContext requirement flags for mode.
 func (m ChannelBindingMode) acceptFlags() uint32 {
+	contract.Requiref(m.valid(), "unknown channel binding mode %d", int(m))
 	flags := uint32(sspi.ASC_REQ_CONNECTION | sspi.ASC_REQ_REPLAY_DETECT)
 	if m == ChannelBindingWhenSupported {
 		flags |= ascReqAllowMissingBindings
@@ -137,6 +142,20 @@ func (m ChannelBindingMode) acceptFlags() uint32 {
 // failure to work the bindings out is an error: the caller must refuse the
 // request rather than authenticate it unbound.
 func requestChannelBindings(r *http.Request, mode ChannelBindingMode) ([]byte, error) {
+	contract.Requiref(mode.valid(), "unknown channel binding mode %d", int(mode))
+	cbt, err := connChannelBindings(r, mode)
+	// Fail closed: with binding on, the caller either gets bindings to hand
+	// SSPI or an error that refuses the request - never neither, which would
+	// authenticate the request unbound.
+	contract.Ensure(mode == ChannelBindingOff || err != nil || len(cbt) > 0,
+		"channel binding is on but neither bindings nor an error were produced")
+	contract.Ensure(mode != ChannelBindingOff || (cbt == nil && err == nil),
+		"channel binding is off but bindings or an error were produced")
+	return cbt, err
+}
+
+// connChannelBindings is the unchecked body of requestChannelBindings.
+func connChannelBindings(r *http.Request, mode ChannelBindingMode) ([]byte, error) {
 	if mode == ChannelBindingOff {
 		return nil, nil
 	}
