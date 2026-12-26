@@ -31,6 +31,7 @@ flowchart LR
             web["web01<br/>gwim servers"]
             cli["cli01<br/>Windows tests"]
             lnx["lnx01<br/>Linux tests"]
+            brw["brw01<br/>Edge"]
         end
     end
     dev -->|"Bicep and Run Command"| net
@@ -38,12 +39,14 @@ flowchart LR
     blob <--> net
     cli -->|"NTLM and Kerberos"| web
     lnx -->|"multi-leg Kerberos"| web
+    brw -->|"Kerberos from Edge"| web
     web -->|"LDAPS"| dc
     cli -->|"tickets and LDAPS"| dc
     lnx -->|"tickets"| dc
+    brw -->|"tickets"| dc
 ```
 
-Four virtual machines make up the lab. [Bicep](../integration_tests/azure/infra)
+Five virtual machines make up the lab. [Bicep](../integration_tests/azure/infra)
 templates describe the Azure resources, PowerShell and Bash
 [scripts](../integration_tests/azure/scripts) configure the machines, and
 [`gwim-it.ps1`](../integration_tests/azure/gwim-it.ps1) runs it all.
@@ -64,7 +67,7 @@ The design follows from a few goals:
 
 - An Azure subscription that is not a free trial, on which you are Owner or
   Contributor. Free trials are limited to 4 vCPUs.
-- Quota for 8 vCPUs in one region, both in total and for the VM family: four
+- Quota for 10 vCPUs in one region, both in total and for the VM family: five
   VMs of 2 vCPUs each. The default size, `Standard_D2as_v4`, is in the DASv4
   family.
 - PowerShell 7.2 or later, Go, and the Azure CLI.
@@ -94,6 +97,7 @@ A successful run looks like this:
   cli01: PASS ntlm             passed=9 skipped=0 exit=0
   cli01: PASS kerberos         passed=8 skipped=0 exit=0
   ...
+  brw01: PASS browser-edge     passed=2 skipped=0 exit=0
 [01:55] All suites passed
 ```
 
@@ -110,14 +114,15 @@ Each suite's full log is downloaded to `results/<name>/results/<suite>.log`, in
 |---|---|---|
 | `-Name` | `dev` | Names the lab, so several can exist at once. Pass the same name to every command |
 | `-Location` | `westus3` | The Azure region. Used by `up` and `all` only |
-| `-VmSize` | `Standard_D2as_v4` | The size of all four VMs. Used by `up` and `all` only |
+| `-VmSize` | `Standard_D2as_v4` | The size of all five VMs. Used by `up` and `all` only |
 | `-Hours` | `4` | Set by `up` and `all`: how old the lab may get before `reap` deletes it |
 
 The defaults are in the `param` block at the top of `gwim-it.ps1`, and are what
 the lab is tested with. If Azure refuses the size or region, see
 [Troubleshooting](#troubleshooting).
 
-**How long it takes** (one run, December 2026)
+**How long it takes** (one run, December 2026, before `brw01` was added; it
+joins the domain alongside `web01` and `cli01`)
 
 | Step | Time |
 |---|---|
@@ -128,12 +133,13 @@ the lab is tested with. If Azure refuses the size or region, see
 | Join the domain | 1:45 |
 | Start the servers | 0:45 |
 | **`up`, in total** | **about 18 minutes** |
-| **`test`** | **about 2 minutes** |
+| **`test`** | **about 2 minutes**, plus about a minute the first time, while `brw01` installs Node.js |
 
 ## Cost and cleanup
 
-The lab costs about $0.70 an hour while it is up, at list prices in December
-2026, and the four VMs are most of that. Prices differ by region and size, so
+The four-VM lab cost about $0.70 an hour while it was up, at list prices in
+December 2026, and the VMs were most of that. `brw01`, one more Windows VM of
+the same size, adds roughly a quarter. Prices differ by region and size, so
 check the [Azure pricing calculator](https://azure.microsoft.com/pricing/calculator/)
 for yours.
 
@@ -159,6 +165,7 @@ up.
 | `web01` | 10.10.0.5 | Windows Server 2022 Core | Domain member. Runs the gwim servers |
 | `cli01` | 10.10.0.6 | Windows Server 2022 Core | Domain member. Runs the Windows test suites |
 | `lnx01` | 10.10.0.7 | Ubuntu 24.04 | Not in the domain. Runs the `krb5multileg` suites |
+| `brw01` | 10.10.0.8 | Windows Server 2022 with Desktop Experience | Domain member. Runs the browser suite in Edge |
 
 **Why the client and server are separate machines.** When a Windows client logs
 in to a server on its own machine, Windows uses NTLM instead of Kerberos. The
@@ -169,9 +176,14 @@ login in one round trip. `krb5multileg` builds its own tokens to force more,
 and to send wrong or missing channel bindings. See
 [its README](../integration_tests/krb5multileg/README.md).
 
+**Why the browser has a machine of its own.** Edge needs the Desktop
+Experience, which Server Core lacks. Windows Server 2022 with it comes with
+Edge, and needs no client licences, which a Windows 11 image in Azure would.
+`cli01` stays on Server Core, which is smaller and starts faster.
+
 ### The servers on web01
 
-Five servers run side by side, so no test has to restart one in another mode.
+Six servers run side by side, so no test has to restart one in another mode.
 
 | Port | Program | Authentication | Channel binding | LDAP |
 |---|---|---|---|---|
@@ -180,11 +192,17 @@ Five servers run side by side, so no test has to restart one in another mode.
 | 8443 | `min-win-server` | Kerberos | required | yes |
 | 8444 | `min-win-server` | Kerberos | when supported | yes |
 | 8445 | `min-win-server` | Kerberos | off | yes |
+| 8446 | `testserver` | Kerberos | required | no |
 
-All five serve HTTPS only, because gwim refuses to authenticate over plain
-HTTP. `min-win-server` uses `web01`'s certificate (see
-[Certificates](#certificates)). `testserver` makes a self-signed certificate
-each time it starts, which the `ntlm` and `kerberos` suites do not verify.
+All six serve HTTPS only, because gwim refuses to authenticate over plain
+HTTP. `min-win-server`, and `testserver` on 8446, use `web01`'s certificate
+(see [Certificates](#certificates)), because their clients verify it. On 8080
+and 8081 `testserver` makes a self-signed certificate each time it starts,
+which the `ntlm` and `kerberos` suites do not verify.
+
+`testserver` also answers `/whoami` with the user, their domain, and the
+mechanism of the token the server received; the
+[browser suite](#the-browser-suite) checks it.
 
 They all run as the domain account `CORP\svc-gwim`, not as the machine:
 
@@ -196,8 +214,8 @@ They all run as the domain account `CORP\svc-gwim`, not as the machine:
 ### Certificates
 
 `dc01` creates a throwaway root certificate and uses it to sign one certificate
-for LDAPS and one for `web01`. The root is installed as trusted on all three
-Windows machines and handed to the Linux tests as a file, so every client
+for LDAPS and one for `web01`. The root is installed as trusted on every
+Windows machine and handed to the Linux tests as a file, so every client
 verifies TLS properly.
 
 `web01`'s private key is stored in a CNG key provider, because gwim cannot load
@@ -233,6 +251,7 @@ as each of them.
 | `multileg-required` | `lnx01`, with alice's ticket | 8443 | [`integration_tests/krb5multileg`](../integration_tests/krb5multileg) |
 | `multileg-when-supported` | `lnx01`, with alice's ticket | 8444 | same |
 | `multileg-off` | `lnx01`, with alice's ticket | 8445 | same |
+| `browser-edge` | `brw01`, alice, in headless Edge | 8446 | [`integration_tests/browser`](../integration_tests/browser) |
 
 Every test in these suites talks to the lab. Two kinds of test are left out on
 purpose:
@@ -270,15 +289,87 @@ Take `directory-alice`:
 6. The server returns a page listing them, and the test compares the list with
    `directory.json`.
 
+### The browser suite
+
+`browser-edge` logs in the way a person in an organisation would: Edge, on a
+domain member, as `CORP\alice`, to `https://web01.corp.gwim.test:8446/`. The
+name matches the server's SPN, `HTTP/web01.corp.gwim.test`. Edge leaves the
+port out of the SPN, so the port does not matter.
+
+**The client is set up as an organisation would set it up.** Edge sends
+Windows credentials without asking only to sites in the Local intranet zone.
+`run-browser.ps1` writes what Group Policy leaves on a domain member, under
+`HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings`:
+
+| Policy | Registry |
+|---|---|
+| Site to Zone Assignment List: the lab's domain is in zone 1, Local intranet | `ZoneMap\Domains\gwim.test`, value `*` = 1 |
+| Logon options, Intranet zone: automatic logon only in the Intranet zone | `Zones\1`, value `1A00` = `0x20000` |
+
+Windows looks a site up by its registrable domain, the last two labels, so the
+key is `gwim.test`, which covers `web01.corp.gwim.test`. A key named for the
+full domain, `corp.gwim.test`, would never be consulted.
+
+It also turns off IE Enhanced Security Configuration, which maps sites through
+lists of its own on Windows Server, the way Server Manager does. Edge's
+`AuthServerAllowlist` policy is left unset, so it is the zone, and nothing
+else, that lets Edge send credentials.
+
+The zone can only be checked as the user. Asked as `SYSTEM`, which runs
+`run-browser.ps1`, Windows puts every site in the Internet zone, `localhost`
+too. So the suite's first test checks it, as alice.
+
+**Before the suite runs**, `run-browser.ps1` checks, and stops with a clear
+message if one fails:
+
+- `web01.corp.gwim.test` resolves through DNS to `web01`'s own A record, not an
+  alias;
+- the clock is within 4 minutes of `dc01`'s (Kerberos allows 5), after one
+  `w32tm /resync` if needed;
+- a TLS connection to port 8446 validates against the machine's trusted roots.
+
+It installs Node.js (pinned, its SHA-256 checked) and `playwright-core` (pinned
+in `package-lock.json`). Playwright drives the Edge that comes with Windows; it
+downloads no browser of its own.
+
+**The suite** runs as alice through a scheduled task, like the suites on
+`cli01`. It has two tests:
+
+| Test | Passes when |
+|---|---|
+| `TestServerIsInLocalIntranetZone` | Windows, asked as alice, puts the server's URL in the Intranet zone |
+| `TestEdgeLogsInWithKerberos` | Headless Edge gets a 200 from `/whoami`, and the server reports user `alice`, domain `corp.gwim.test` and mechanism `Kerberos` |
+
+A 200 alone would not prove Kerberos: Negotiate can fall back to NTLM. So the
+test checks two things the server observed:
+
+- **The mechanism**: `testserver` decodes the token it received, looking inside
+  SPNEGO at the mechanism token itself: the list of mechanisms a token
+  offers need not match the one it carries.
+- **The domain**: a Kerberos login names the realm (`corp.gwim.test`); an NTLM
+  login names the NetBIOS domain (`corp`).
+
+This server also runs without `WithNTLM`, so gwim itself refuses a login that
+ends in NTLM, and requires channel binding, so a pass shows that Edge bound its
+login to the TLS connection.
+
+Edge runs with a fresh, regular profile. Playwright's usual contexts are
+InPrivate, and Edge by default sends no Windows credentials from those.
+
+After the tests, the log records `klist tickets` from the same logon, with a
+line saying whether it holds a ticket for `HTTP/web01.corp.gwim.test`. That is
+evidence only; the verdict rests on what the server saw.
+
 ### Network access
 
 The VMs have no public addresses, and nothing on the internet can open a
 connection to them. A NAT gateway gives them outbound access, which they need to
-reach the storage account and, on `lnx01`, the Ubuntu package servers.
+reach the storage account, and on `lnx01` the Ubuntu package servers, and on
+`brw01` nodejs.org and the npm registry.
 
 All four machines start with Azure's DNS, so they can boot at once before the
-domain exists. Joining the domain switches `web01` and `cli01` to `dc01`, which
-forwards other names to Azure. `lnx01` uses entries in `/etc/hosts` instead.
+domain exists. Joining the domain switches `web01`, `cli01` and `brw01` to
+`dc01`, which forwards other names to Azure. `lnx01` uses entries in `/etc/hosts` instead.
 
 ### Secrets
 
@@ -302,10 +393,15 @@ line. In GitHub Actions it is also masked in the log.
 | `infra/main.bicepparam` | Reads the parameters from environment variables |
 | `scripts/common.ps1` | Helpers, added to the start of every Windows script |
 | `scripts/promote-dc.ps1`, `configure-dc.ps1` | Set up `dc01` |
-| `scripts/join.ps1` | Joins `web01` and `cli01` to the domain |
+| `scripts/join.ps1` | Joins `web01`, `cli01` and `brw01` to the domain |
 | `scripts/configure-web.ps1` | Starts the servers |
 | `scripts/run-windows.ps1`, `run-linux.sh` | Run the suites |
+| `scripts/run-browser.ps1` | Sets up `brw01`'s intranet zone and Node.js, checks DNS, time and TLS, and runs the browser suite |
 | `scripts/cloud-init.yaml` | Installs `kinit` and `jq` on `lnx01` |
+
+The browser test itself is in
+[`integration_tests/browser`](../integration_tests/browser): `edge-login.mjs`
+and the `package.json` and lock file that pin Playwright.
 
 ### Running scripts on the VMs
 
@@ -327,7 +423,7 @@ only a few on each VM, and every call creates a new one.
 
 1. **Check.** Stop if a lab with this name exists.
 2. **Deploy.** Generate a random password and deploy the Bicep templates. The
-   four VMs are created in parallel. The password and storage account name are
+   five VMs are created in parallel. The password and storage account name are
    saved in `.lab/<name>.json`, which git ignores.
 3. **Build.** Cross-compile the servers and tests on your machine and upload
    them with `directory.json`. The VMs need neither Go nor your source.
@@ -337,7 +433,8 @@ only a few on each VM, and every call creates a new one.
 5. **Create the accounts.** After the restart, `configure-dc.ps1` waits for
    Active Directory, creates everything in `directory.json` plus `svc-gwim`, and
    checks that LDAPS works.
-6. **Join.** `web01` and `cli01` join the domain in parallel, then restart.
+6. **Join.** `web01`, `cli01` and `brw01` join the domain in parallel, then
+   restart.
 7. **Start the servers.** `configure-web.ps1` installs the certificate, opens
    the firewall, starts the five servers, and waits until all are listening.
 
@@ -346,10 +443,11 @@ own VM could be cut off before reporting its result.
 
 ### `test`
 
-1. Rebuild and upload every binary and `directory.json`.
+1. Rebuild and upload every binary, `directory.json` and the browser test.
 2. Run `configure-web.ps1` again. It stops the old servers and starts the new
    ones.
-3. Run `run-windows.ps1` and `run-linux.sh` at the same time.
+3. Run `run-windows.ps1`, `run-linux.sh` and `run-browser.ps1` at the same
+   time.
 4. Download the logs to `results/<name>/results/<suite>.log`.
 5. Fail if any suite failed.
 
@@ -375,6 +473,15 @@ A suite passes only if all three of these hold:
 The last rule matters because gwim's Kerberos tests skip themselves when they
 cannot get a ticket. That is helpful on a laptop, but here it would make a
 broken lab look healthy.
+
+The browser suite prints its results in the same format as `go test -v`, so
+the same rules judge it. `Invoke-Suites`, in `common.ps1`, applies them on
+`cli01` and `brw01` alike.
+
+For a Windows suite that fails, the output also shows its last few failure
+lines and test messages, before the one-line results. Azure returns only the
+last 4 KB of a script's output, so the results come last. The whole log is in
+`results/`.
 
 ### `down`, `all` and `reap`
 
@@ -476,7 +583,8 @@ tests.
 |---|---|
 | gwim, a server, or test code | `test` |
 | An `expect` block in `directory.json` | `test` |
-| `run-windows.ps1`, `run-linux.sh`, `configure-web.ps1` | `test` |
+| `run-windows.ps1`, `run-linux.sh`, `run-browser.ps1`, `configure-web.ps1` | `test` |
+| The browser test, or the Playwright version in its `package.json` (then run `npm install --package-lock-only` there) | `test` |
 | The list of ports in `configure-web.ps1` | `down`, then `up` (the firewall rule is created once) |
 | An account or group in `directory.json` | `down`, then `up` |
 | Anything in `infra/`, or any other script | `down`, then `up` |
@@ -500,6 +608,7 @@ tests.
 | `directory-*` | Add a `Test...` function to `integration_tests/directory`. It runs once for each login user |
 | `multileg-*` | Add a `Test...` function to `integration_tests/krb5multileg`, in a file tagged `integration`. It runs in all three binding modes. A test that needs no server belongs in an untagged file instead, and its name goes in the `offline` list in `run-linux.sh` |
 | `ntlm`, `kerberos` | Write the function in `harness_test.go`, then add a `t.Run` line for it to `TestAuthn` in `main_test.go`: in the matching `case`, or above the `switch` for both |
+| `browser-edge` | Add an `await test('TestName', async (log) => { ... })` block to `integration_tests/browser/edge-login.mjs`. Throw to fail. Launch Edge as `TestEdgeLogsInWithKerberos` does |
 
 Then run `./gwim-it.ps1 test`.
 
@@ -663,10 +772,15 @@ For a new server program, make three more changes:
 | A suite reports `exit=timeout` | It ran for more than 5 minutes |
 | `up` failed partway, or was interrupted | The lab still costs money. Run `down`: it also stops a deployment that is still running. See [Interrupted runs](#interrupted-runs) |
 | `... is already being deleted; waiting` | An earlier teardown was interrupted after it asked Azure to delete the group. `down` waits for that deletion to finish |
+| `browser-edge`: `TestServerIsInLocalIntranetZone` fails | The zone mapping did not apply for alice. Check `ZoneMap\Domains\gwim.test` under the policy key on `brw01`, and that the machine's `ZoneMap` value `IEHarden` is 0. Do not check the zone from Run Command: as `SYSTEM` every site is in the Internet zone |
+| `browser-edge`: `/whoami answered 401` | Edge sent no credentials, or the server refused them. If the zone test passed, read `server-8446.log` on `web01`: `testserver` logs why it refused each request. The first 401 of every login, the challenge, is expected there |
+| `browser-edge`: mechanism `NTLM`, or domain `corp` | Edge fell back to NTLM: usually no ticket for `HTTP/web01.corp.gwim.test`. The `klist` lines at the end of the log say whether alice holds one. Check the SPN on `svc-gwim`, and DNS on `brw01` |
+| `browser-edge`: `ERR_CERT_AUTHORITY_INVALID` | `brw01` does not trust the lab's root; `join.ps1` installs it. Rebuild the lab |
+| `run-browser.ps1` fails downloading Node.js or running `npm ci` | `brw01` reaches nodejs.org and the npm registry through the NAT gateway. Run `test` again; a checksum mismatch means the download was not the pinned file |
 | `dc01: WARNING: ... No static IP addresses were found on this computer`, while the forest is created | Expected, and harmless. Each VM's address is fixed on its Azure network interface (in `infra/lab.bicep`), and Azure's DHCP always hands out that address; Windows checks only its own adapter settings, so it cannot tell. Do not set a static address inside Windows: on an Azure VM that can cut it off from the network, and with it Run Command |
 
 **Logs.** Test logs are in `results/<name>/results/`. Server logs stay on
-`web01`, named by port. To read one while the lab is up:
+`web01`, named by port: `server-8446.log` is the server the browser suite uses. To read one while the lab is up:
 
 ```powershell
 az vm run-command invoke -g gwim-it-dev -n web01 --command-id RunPowerShellScript `

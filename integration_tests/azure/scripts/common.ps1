@@ -12,8 +12,8 @@ $cfg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Config)) | C
 $work = 'C:\gwim'
 $null = New-Item -ItemType Directory -Force "$work\logs"
 
-function Get-Blob([string]$Name) {
-    $path = Join-Path $work (Split-Path $Name -Leaf)
+function Get-Blob([string]$Name, [string]$Dir = $work) {
+    $path = Join-Path $Dir (Split-Path $Name -Leaf)
     # Windows can hold a program's file for a moment after the program ends.
     Wait-Until "the download of $Name" -Seconds 60 {
         Invoke-WebRequest -UseBasicParsing -Uri "$($cfg.containerUrl)/${Name}?$($cfg.sas)" -OutFile $path
@@ -68,4 +68,43 @@ function Start-AsDomainUser([string]$Name, [string]$Sam, [string]$CommandLine) {
     $null = Register-ScheduledTask -Force -TaskName $Name -Action $action -Settings $settings `
         -User $account -Password $cfg.password
     Start-ScheduledTask -TaskName $Name
+}
+
+# Runs each suite (name, user, run) as its user, one at a time, uploads its log
+# to results/, and prints one line for it. Sets $failedSuites to how many
+# failed: a return value would take in everything it prints.
+#
+# A suite passes only with exit code 0, at least one passed test and no skipped
+# one. The Kerberos tests skip themselves when there is no ticket; in this lab
+# that is a failure, or a broken setup would look green.
+function Invoke-Suites([object[]]$Suites) {
+    $null = icacls "$work\logs" /grant 'Users:(OI)(CI)M'
+    $lines = @()
+    $script:failedSuites = 0
+    foreach ($s in $Suites) {
+        Start-AsDomainUser $s.name $s.user $s.run
+        $log = "$work\logs\$($s.name).log"
+        $code = 'timeout'
+        try {
+            Wait-Until $s.name -Seconds 300 { Get-Content "$work\logs\$($s.name).exit" }
+            $code = "$(Get-Content "$work\logs\$($s.name).exit")".Trim()
+        } catch { Stop-ScheduledTask -TaskName $s.name }
+
+        $text = if (Test-Path $log) { @(Get-Content $log) } else { @() }
+        $skips = @($text -match '--- SKIP').Count
+        $passes = @($text -match '--- PASS').Count
+        $ok = $code -eq '0' -and $skips -eq 0 -and $passes -gt 0
+        $lines += '{0} {1,-16} passed={2} skipped={3} exit={4}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $s.name, $passes, $skips, $code
+        if (-not $ok) {
+            $script:failedSuites++
+            # Run Command returns only the last 4 KB of output, so show just
+            # the failures and test messages; the whole log is in results/.
+            Write-Output "== $($s.name): failures and messages"
+            $text -match '--- FAIL|^ {4,}\S|^klist:|^panic:' | Select-Object -Last 12 |
+                ForEach-Object { Write-Output "  $(if ($_.Length -gt 200) { $_.Substring(0, 200) + '...' } else { $_ })" }
+        }
+        if (Test-Path $log) { Send-Blob $log "results/$($s.name).log" }
+    }
+    # Last, so that the 4 KB keeps them.
+    $lines | ForEach-Object { Write-Output $_ }
 }

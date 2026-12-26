@@ -30,6 +30,9 @@ $servers = @(
     @{ port = 8443; run = "$secure -server-addr :8443 -channel-binding required" }
     @{ port = 8444; run = "$secure -server-addr :8444 -channel-binding when-supported" }
     @{ port = 8445; run = "$secure -server-addr :8445 -channel-binding off" }
+    # For Edge on brw01: web01's certificate, which a browser verifies, and a
+    # /whoami page that reports the mechanism of the token the server received.
+    @{ port = 8446; run = "$work\testserver.exe -addr :8446 -use-ntlm=false -cert-subject $webFqdn -channel-binding required" }
 )
 
 $ports = [int[]]$servers.port

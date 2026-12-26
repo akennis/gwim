@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -29,9 +30,49 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "Address to listen on")
 	useNTLM := flag.Bool("use-ntlm", true, "Use NTLM if true, otherwise Kerberos")
+	certSubject := flag.String("cert-subject", "", "Serve the LocalMachine store's certificate with this exact name, which a browser can verify, instead of a self-signed one")
+	binding := flag.String("channel-binding", "off", "off, when-supported or required. The integration client sends no channel bindings, so it needs off")
 	flag.Parse()
 
+	var bindingMode gwim.ChannelBindingMode
+	switch *binding {
+	case "off":
+		bindingMode = gwim.ChannelBindingOff
+	case "when-supported":
+		bindingMode = gwim.ChannelBindingWhenSupported
+	case "required":
+		bindingMode = gwim.ChannelBindingRequired
+	default:
+		log.Fatalf("invalid -channel-binding %q: use off, when-supported or required", *binding)
+	}
+	serverMode := mechKerberos
+	if *useNTLM {
+		serverMode = mechNTLM
+	}
+
 	mux := http.NewServeMux()
+	// Who the server authenticated, and how, for a browser test to check: a
+	// 200 alone could hide a fallback to NTLM. mechanism is read from the
+	// token the server received; domain is the realm for Kerberos
+	// (corp.example.com) and the NetBIOS name for NTLM (corp).
+	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
+		username, ok := gwim.User(r)
+		if !ok {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		domain, _ := gwim.UserDomain(r)
+		mechanism := recordedMechanism(r)
+		fmt.Fprintf(os.Stderr, "TestServer: whoami %s, domain %s, mechanism %s\n", username, domain, mechanism)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"user":       username,
+			"domain":     domain,
+			"mechanism":  mechanism,
+			"serverMode": serverMode,
+		})
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if username, ok := gwim.User(r); ok {
 			fmt.Fprintf(os.Stderr, "TestServer: Authenticated user %s\n", username)
@@ -46,23 +87,31 @@ func main() {
 	if *useNTLM {
 		sspiOpts = append(sspiOpts, gwim.WithNTLM())
 	}
-	// The integration client drives SSPI directly and sends no channel
-	// bindings, which binding (on by default) would refuse.
-	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(gwim.ChannelBindingOff))
+	// Off by default: the integration client drives SSPI directly and sends
+	// no channel bindings, which binding would refuse. Browsers send them.
+	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(bindingMode))
+	sspiOpts = append(sspiOpts, gwim.WithSSPIErrorHandlers(loggedErrorHandlers))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
 	if err != nil {
 		log.Fatalf("Failed to create SSPI provider: %v", err)
 	}
 
-	// gwim authenticates only over TLS. The certificate is made for this
-	// run; the integration client does not verify it.
-	cert, err := selfSignedCert()
-	if err != nil {
+	// gwim authenticates only over TLS. Without -cert-subject the
+	// certificate is made for this run; the integration client does not
+	// verify it.
+	var cert tls.Certificate
+	if *certSubject != "" {
+		source, err := gwim.GetWin32CertExact(*certSubject, gwim.CertStoreLocalMachine)
+		if err != nil {
+			log.Fatalf("Failed to load the certificate %q: %v", *certSubject, err)
+		}
+		cert = source.Certificate
+	} else if cert, err = selfSignedCert(); err != nil {
 		log.Fatalf("Failed to create a certificate: %v", err)
 	}
 	server := &http.Server{
 		Addr:      *addr,
-		Handler:   sspiProvider.Middleware(mux),
+		Handler:   recordMechanism(sspiProvider.Middleware(mux)),
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 	}
 
@@ -75,7 +124,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", *addr, err)
 	}
-	fmt.Printf("Test server listening on https://%s (NTLM=%v)\n", ln.Addr().String(), *useNTLM)
+	fmt.Printf("Test server listening on https://%s (NTLM=%v, channel binding %s)\n", ln.Addr().String(), *useNTLM, *binding)
 
 	// Graceful shutdown
 	stop := make(chan os.Signal, 1)
@@ -98,6 +147,25 @@ func main() {
 	}
 
 	fmt.Println("Server exiting")
+}
+
+// logged answers as gwim's default handler does, and logs why: the defaults
+// log nothing, and a refused login, such as a browser's, is otherwise a bare
+// 401 with no reason anywhere.
+func logged(status int, body string) gwim.AuthErrorHandler {
+	return func(w http.ResponseWriter, r *http.Request, err error) {
+		fmt.Fprintf(os.Stderr, "TestServer: %s %s from %s: %d: %v\n", r.Method, r.URL.Path, r.RemoteAddr, status, err)
+		http.Error(w, body, status)
+	}
+}
+
+var loggedErrorHandlers = gwim.AuthErrorHandlers{
+	OnUnauthorized:     logged(http.StatusUnauthorized, "Unauthorized"),
+	OnInvalidToken:     logged(http.StatusBadRequest, "Invalid Token"),
+	OnAuthFailed:       logged(http.StatusUnauthorized, "Authentication Failed"),
+	OnIdentityError:    logged(http.StatusInternalServerError, "Identity Error"),
+	OnDomainNotAllowed: logged(http.StatusForbidden, "Forbidden"),
+	OnTLSRequired:      logged(http.StatusForbidden, "HTTPS Required"),
 }
 
 // selfSignedCert makes a throwaway certificate for this machine's names and

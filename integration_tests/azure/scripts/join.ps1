@@ -1,4 +1,4 @@
-# web01 and cli01: join the domain. gwim-it.ps1 restarts the VM afterwards.
+# web01, cli01 and brw01: join the domain. gwim-it.ps1 restarts the VM afterwards.
 $nic = Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1
 Set-DnsClientServerAddress -InterfaceIndex $nic.InterfaceIndex -ServerAddresses $cfg.dcIp
 Clear-DnsClientCache
