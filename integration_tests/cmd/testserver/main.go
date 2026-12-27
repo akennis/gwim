@@ -12,6 +12,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -29,9 +31,58 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "Address to listen on")
 	useNTLM := flag.Bool("use-ntlm", true, "Use NTLM if true, otherwise Kerberos")
+	certSubject := flag.String("cert-subject", "", "Serve the LocalMachine store's certificate with this exact name, which a browser can verify, instead of a self-signed one")
+	binding := flag.String("channel-binding", "off", "off, when-supported or required. The integration client sends no channel bindings, so it needs off")
+	echoToken := flag.Bool("echo-token", false, "Return the token that authenticated a /whoami request, so a test can replay it. Lab only")
+	logTokens := flag.Bool("log-tokens", false, "Log every Negotiate token in full, the server's included, to capture test fixtures. Lab only")
 	flag.Parse()
 
+	var bindingMode gwim.ChannelBindingMode
+	switch *binding {
+	case "off":
+		bindingMode = gwim.ChannelBindingOff
+	case "when-supported":
+		bindingMode = gwim.ChannelBindingWhenSupported
+	case "required":
+		bindingMode = gwim.ChannelBindingRequired
+	default:
+		log.Fatalf("invalid -channel-binding %q: use off, when-supported or required", *binding)
+	}
+	serverMode := mechKerberos
+	if *useNTLM {
+		serverMode = mechNTLM
+	}
+
 	mux := http.NewServeMux()
+	// Who the server authenticated, and how, for a browser test to check: a
+	// 200 alone could hide a fallback to NTLM. mechanism is read from the
+	// token the server received; domain is the realm for Kerberos
+	// (corp.example.com) and the NetBIOS name for NTLM (corp).
+	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
+		username, ok := gwim.User(r)
+		if !ok {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		domain, _ := gwim.UserDomain(r)
+		seen := requestObserved(r)
+		fmt.Fprintf(os.Stderr, "TestServer: whoami %s, domain %s, mechanism %s\n", username, domain, seen.mechanism)
+		reply := map[string]string{
+			"user":       username,
+			"domain":     domain,
+			"mechanism":  seen.mechanism,
+			"serverMode": serverMode,
+			"proto":      r.Proto,
+		}
+		// The client already holds this token; it comes back so that the
+		// test can send it again and check that the server refuses it.
+		if *echoToken && seen.token != nil {
+			reply["token"] = base64.StdEncoding.EncodeToString(seen.token)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(reply)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if username, ok := gwim.User(r); ok {
 			fmt.Fprintf(os.Stderr, "TestServer: Authenticated user %s\n", username)
@@ -46,23 +97,31 @@ func main() {
 	if *useNTLM {
 		sspiOpts = append(sspiOpts, gwim.WithNTLM())
 	}
-	// The integration client drives SSPI directly and sends no channel
-	// bindings, which binding (on by default) would refuse.
-	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(gwim.ChannelBindingOff))
+	// Off by default: the integration client drives SSPI directly and sends
+	// no channel bindings, which binding would refuse. Browsers send them.
+	sspiOpts = append(sspiOpts, gwim.WithChannelBinding(bindingMode))
+	sspiOpts = append(sspiOpts, gwim.WithSSPIErrorHandlers(loggedErrorHandlers))
 	sspiProvider, err := gwim.NewSSPIProvider(sspiOpts...)
 	if err != nil {
 		log.Fatalf("Failed to create SSPI provider: %v", err)
 	}
 
-	// gwim authenticates only over TLS. The certificate is made for this
-	// run; the integration client does not verify it.
-	cert, err := selfSignedCert()
-	if err != nil {
+	// gwim authenticates only over TLS. Without -cert-subject the
+	// certificate is made for this run; the integration client does not
+	// verify it.
+	var cert tls.Certificate
+	if *certSubject != "" {
+		source, err := gwim.GetWin32CertExact(*certSubject, gwim.CertStoreLocalMachine)
+		if err != nil {
+			log.Fatalf("Failed to load the certificate %q: %v", *certSubject, err)
+		}
+		cert = source.Certificate
+	} else if cert, err = selfSignedCert(); err != nil {
 		log.Fatalf("Failed to create a certificate: %v", err)
 	}
 	server := &http.Server{
 		Addr:      *addr,
-		Handler:   sspiProvider.Middleware(mux),
+		Handler:   observeTokens(sspiProvider.Middleware(mux), *logTokens),
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 	}
 
@@ -75,7 +134,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to listen on %s: %v", *addr, err)
 	}
-	fmt.Printf("Test server listening on https://%s (NTLM=%v)\n", ln.Addr().String(), *useNTLM)
+	fmt.Printf("Test server listening on https://%s (NTLM=%v, channel binding %s)\n", ln.Addr().String(), *useNTLM, *binding)
 
 	// Graceful shutdown
 	stop := make(chan os.Signal, 1)
@@ -98,6 +157,28 @@ func main() {
 	}
 
 	fmt.Println("Server exiting")
+}
+
+// logged answers with the status gwim's default handler uses, and logs why.
+// The page also gives the reason and the mechanism of the token the server
+// received, so that a browser test can say why it was refused without the
+// server's log. Only a test server may do that: the reason can carry details
+// of the directory and the server.
+func logged(status int, title string) gwim.AuthErrorHandler {
+	return func(w http.ResponseWriter, r *http.Request, err error) {
+		mechanism := recordedMechanism(r)
+		fmt.Fprintf(os.Stderr, "TestServer: %s %s %s from %s: %d: %v [token: %s]\n", r.Proto, r.Method, r.URL.Path, r.RemoteAddr, status, err, mechanism)
+		http.Error(w, fmt.Sprintf("%s: %v [token: %s]", title, err, mechanism), status)
+	}
+}
+
+var loggedErrorHandlers = gwim.AuthErrorHandlers{
+	OnUnauthorized:     logged(http.StatusUnauthorized, "Unauthorized"),
+	OnInvalidToken:     logged(http.StatusBadRequest, "Invalid Token"),
+	OnAuthFailed:       logged(http.StatusUnauthorized, "Authentication Failed"),
+	OnIdentityError:    logged(http.StatusInternalServerError, "Identity Error"),
+	OnDomainNotAllowed: logged(http.StatusForbidden, "Forbidden"),
+	OnTLSRequired:      logged(http.StatusForbidden, "HTTPS Required"),
 }
 
 // selfSignedCert makes a throwaway certificate for this machine's names and

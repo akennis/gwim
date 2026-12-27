@@ -23,7 +23,12 @@ param(
 
     # How long before "reap" may delete a forgotten lab.
     [ValidateRange(1, 72)]
-    [int]$Hours = 4
+    [int]$Hours = 4,
+
+    # For "test": the browser suite's server logs every Negotiate token in
+    # full, to capture real ones as test fixtures. Not for routine runs: the
+    # logs, and CI's artifacts, then hold the lab's login tokens.
+    [switch]$CaptureTokens
 )
 
 $ErrorActionPreference = 'Stop'
@@ -153,6 +158,9 @@ function Build-Binaries([string]$Out) {
         }
     } finally { $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $saved }
     Copy-Item "$PSScriptRoot/directory.json" $Out
+    # The browser test needs no build: brw01 installs its one package itself.
+    $null = New-Item -ItemType Directory "$Out/browser"
+    Copy-Item "$repo/integration_tests/browser/*" "$Out/browser" -Include package.json, package-lock.json, *.mjs, *.ps1
 }
 
 function Connect-Storage($State) {
@@ -176,6 +184,7 @@ function New-Config($State) {
         password     = $State.password
         dcIp         = $dcIp
         webIp        = $webIp
+        logTokens    = [bool]$CaptureTokens
     } | ConvertTo-Json -Compress
     [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
 }
@@ -192,7 +201,7 @@ function Invoke-Up {
     $password = 'Gw1' + -join (1..25 | ForEach-Object { $chars[[Security.Cryptography.RandomNumberGenerator]::GetInt32($chars.Count)] })
     if ($env:GITHUB_ACTIONS) { Write-Host "::add-mask::$password" }
 
-    Step 'Deploying the network, storage and four VMs'
+    Step 'Deploying the network, storage and five VMs'
     $env:GWIM_IT_GROUP = $group
     $env:GWIM_IT_LOCATION = $Location
     $env:GWIM_IT_EXPIRES = (Get-Date).ToUniversalTime().AddHours($Hours).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
@@ -220,9 +229,9 @@ function Invoke-Up {
     Step 'Creating users and groups'
     Invoke-VmScript $state dc01 configure-dc.ps1 $config
 
-    Step 'Joining web01 and cli01'
-    Invoke-VmScript $state web01, cli01 join.ps1 $config
-    Restart-LabVm $state web01, cli01
+    Step 'Joining web01, cli01 and brw01'
+    Invoke-VmScript $state web01, cli01, brw01 join.ps1 $config
+    Restart-LabVm $state web01, cli01, brw01
 
     Step 'Starting the gwim servers'
     Invoke-VmScript $state web01 configure-web.ps1 $config
@@ -247,8 +256,14 @@ function Invoke-Test([switch]$Fresh) {
     $jobs = @(
         Start-VmScript $state cli01 run-windows.ps1 $config 45
         Start-VmScript $state lnx01 run-linux.sh $config 30
+        Start-VmScript $state brw01 run-browser.ps1 $config 30
     )
     $results = @($jobs | ForEach-Object { Wait-VmScript $_ })
+    # The servers' side of each login, kept with the test logs. A failure
+    # here loses only those logs, so it does not fail the run.
+    if (-not (Wait-VmScript (Start-VmScript $state web01 collect-logs.ps1 $config 5))) {
+        Write-Warning "could not collect the server logs from web01"
+    }
 
     $logs = "$PSScriptRoot/results/$Name"
     Remove-Item -Recurse -Force $logs -ErrorAction SilentlyContinue

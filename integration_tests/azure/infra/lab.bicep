@@ -15,6 +15,14 @@ var windowsImage = {
   sku: '2022-datacenter-core-smalldisk-g2'
   version: 'latest'
 }
+// brw01 runs Edge, which needs the Desktop Experience. Windows Server 2022
+// comes with Edge; a Windows 11 image would need client licences.
+var windowsDesktopImage = {
+  publisher: 'MicrosoftWindowsServer'
+  offer: 'WindowsServer2022'
+  sku: '2022-datacenter-smalldisk-g2'
+  version: 'latest'
+}
 var linuxImage = {
   publisher: 'Canonical'
   offer: 'ubuntu-24_04-lts'
@@ -25,10 +33,11 @@ var linuxImage = {
 // The addresses of dc01 and web01 are also set in gwim-it.ps1, which passes
 // them to the VM scripts.
 var machines = [
-  { name: 'dc01', ip: '10.10.0.4', windows: true }
-  { name: 'web01', ip: '10.10.0.5', windows: true }
-  { name: 'cli01', ip: '10.10.0.6', windows: true }
-  { name: 'lnx01', ip: '10.10.0.7', windows: false }
+  { name: 'dc01', ip: '10.10.0.4', windows: true, desktop: false }
+  { name: 'web01', ip: '10.10.0.5', windows: true, desktop: false }
+  { name: 'cli01', ip: '10.10.0.6', windows: true, desktop: false }
+  { name: 'lnx01', ip: '10.10.0.7', windows: false, desktop: false }
+  { name: 'brw01', ip: '10.10.0.8', windows: true, desktop: true }
 ]
 
 // The VMs have no public addresses and accept nothing from the internet. The
@@ -52,7 +61,7 @@ resource nat 'Microsoft.Network/natGateways@2024-05-01' = {
   }
 }
 
-// Azure DNS stays the default so all four VMs can boot at once, before the
+// Azure DNS stays the default so all the VMs can boot at once, before the
 // domain exists. join.ps1 points the domain members at dc01.
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: 'vnet'
@@ -101,7 +110,7 @@ resource vms 'Microsoft.Compute/virtualMachines@2024-07-01' = [
     properties: {
       hardwareProfile: { vmSize: vmSize }
       storageProfile: {
-        imageReference: m.windows ? windowsImage : linuxImage
+        imageReference: !m.windows ? linuxImage : m.desktop ? windowsDesktopImage : windowsImage
         osDisk: {
           name: '${m.name}-os'
           createOption: 'FromImage'

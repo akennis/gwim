@@ -1,0 +1,10 @@
+{
+  "name": "gwim-browser-tests",
+  "private": true,
+  "description": "Logs in to a gwim server with headless Edge, run in the Azure lab. See docs/azure-testing.md.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "playwright-core": "1.66.1"
+  }
+}
