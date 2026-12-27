@@ -89,8 +89,8 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 
 ### FV-0.5 `unsafe` audit and `checkptr`
 - **Status:** todo · **Estimate:** 1d · **Depends on:** —
-- **Scope:** `authn_kerberos.go` (`GetUsername`, `PackageName`),
-  `authn_ntlm.go` (`getSSPIUsername`), `internal/cert/store.go`
+- **Scope:** `authn_negotiate.go` (`GetUsername`, `PackageName`,
+  `getSSPIUsername`), `internal/cert/store.go`
   (`CertsMatching`).
 - **Produce:** replace the fixed-size array casts (`(*[2 << 20]uint16)`,
   `(*[1 << 10]uint16)`) with a bounded NUL scan via `unsafe.Slice`; document
@@ -120,18 +120,19 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 - **Status:** todo · **Estimate:** 4d · **Depends on:** —
 - **Produce:** in `internal/auth/decide.go`, a pure function per middleware
   step, e.g.
-  `decideKerberos(in KerberosInput) KerberosAction` where the input is the
+  `decideNegotiate(in NegotiateInput) NegotiateAction` where the input is the
   server configuration (connection ID, certificate holder), header,
   restored-identity state, channel-binding result, trackability, session
   state and SSPI step result, and the action is one of
   *refuse as not configured*,
   *pass on (r)*, *challenge(token)*, *refuse(handler, err)*,
-  *hand on identity(user, domain, mutualToken)*. Same for NTLM and for the
-  LDAP `enrich` step.
+  *hand on identity(user, domain, mutualToken)*, with the accepted
+  packages (Kerberos only, or Kerberos or NTLM) as part of the
+  configuration. Same for the LDAP `enrich` step.
 - **Rule:** the decision function performs no I/O, takes no locks and
   touches no cache; the handler executes the action.
-- **Done when:** the Kerberos and NTLM middlewares are thin shells over their
-  decision functions, existing tests pass unchanged, and
+- **Done when:** the authentication middleware is a thin shell over its
+  decision function, existing tests pass unchanged, and
   `FuzzKerberosAuthnIdentity` targets the decision function directly as well.
 
 ### FV-1.2 TLA+ model: inbound handshake
@@ -139,7 +140,7 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 - **Produce:** `spec/tla/InboundHandshake.tla` + `.cfg`.
 - **Model:** connections (HTTP/1 and HTTP/2), requests arriving concurrently
   per connection, the session cache keyed by connection ID with eviction,
-  `kerberosSession` / `ntlmSession` with mutex and `released`, the SSPI
+  `handshakeSession` with mutex, scheme and `released`, the SSPI
   contract model as the environment, restored identities, the allow-list.
 - **Model also:** servers prepared by `ConfigureServer` or not, with or
   without certificate capture; SSPI continuations that carry a KRB-ERROR.
@@ -312,7 +313,7 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 
 ### FV-4.3 Verify the decision functions
 - **Status:** todo · **Estimate:** 5d · **Depends on:** FV-1.1, FV-4.2
-- **Produce:** Gobra proofs that `decideKerberos` and `decideNTLM` hand on an
+- **Produce:** Gobra proofs that `decideNegotiate` hands on an
   identity only when C1's conditions hold, and that `enrich`'s decision
   satisfies C9.
 - **Done when:** verified in CI; the TLA+ model of FV-1.2 references the same

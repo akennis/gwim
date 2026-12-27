@@ -245,8 +245,19 @@ type sspiConfig struct {
 // SSPIOption configures an SSPIProvider.
 type SSPIOption func(*sspiConfig)
 
-// WithNTLM configures the SSPIProvider to use NTLM instead of Kerberos.
-// Required for non-domain or localhost scenarios.
+// WithNTLM lets the SSPIProvider accept NTLM as well as Kerberos. NTLM is
+// needed for non-domain or localhost scenarios.
+//
+// Without this option - the default - the provider accepts Kerberos and
+// nothing else: it offers only the Negotiate scheme, refuses a raw NTLM
+// token at once, and refuses a Negotiate handshake that settles on NTLM, or
+// on any package but Kerberos, once it completes. Leave the option out
+// wherever Kerberos must be required.
+//
+// With it the provider offers both the Negotiate and the NTLM schemes and
+// accepts a handshake that ends in Kerberos or NTLM under either: clients
+// that can use Kerberos still do, and the rest fall back to NTLM. Every NTLM
+// login takes two legs on one HTTP/1.1 connection; see ConfigureServer.
 func WithNTLM() SSPIOption {
 	return func(c *sspiConfig) {
 		c.useNTLM = true
@@ -351,12 +362,12 @@ func WithChannelBinding(mode ChannelBindingMode) SSPIOption {
 	}
 }
 
-// SSPIProvider authenticates requests using Windows SSPI (Kerberos or NTLM).
+// SSPIProvider authenticates requests using Windows SSPI: Kerberos, and NTLM
+// too when created WithNTLM.
 // Create one with NewSSPIProvider, then register its Middleware method with
 // your router's Use() method or wrap handlers manually.
 type SSPIProvider struct {
-	creds      *sspi.Credentials
-	useNTLM    bool
+	creds *sspi.Credentials
 	// channelBinding is the mode the middleware enforces, which
 	// ConfigureServer must prepare the server for.
 	channelBinding ChannelBindingMode
@@ -384,14 +395,13 @@ func NewSSPIProvider(opts ...SSPIOption) (*SSPIProvider, error) {
 		return nil, fmt.Errorf("failed to acquire credentials for SPNEGO: %w", err)
 	}
 
-	var mw func(http.Handler) http.Handler
+	accepted := iauth.KerberosOnly
 	if cfg.useNTLM {
-		mw = iauth.NtlmAuthn(serverCreds, cfg.errHandlers, srvOpts)
-	} else {
-		mw = iauth.KerberosAuthn(serverCreds, cfg.errHandlers, srvOpts)
+		accepted = iauth.KerberosOrNTLM
 	}
+	mw := iauth.NegotiateAuthn(serverCreds, accepted, cfg.errHandlers, srvOpts)
 
-	return &SSPIProvider{creds: serverCreds, useNTLM: cfg.useNTLM, channelBinding: cfg.channelBinding, middleware: mw}, nil
+	return &SSPIProvider{creds: serverCreds, channelBinding: cfg.channelBinding, middleware: mw}, nil
 }
 
 // Close releases the Windows SSPI credentials held by this provider.

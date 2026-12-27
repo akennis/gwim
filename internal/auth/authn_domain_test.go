@@ -108,7 +108,7 @@ func TestNtlmAuthn_AllowedDomains(t *testing.T) {
 	for _, tt := range domainCases(`CORP\Alice`, `OTHER\alice`, "alice", "corp") {
 		t.Run(tt.name, func(t *testing.T) {
 			np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: tt.principal, updateErrs: []error{sspi.SEC_E_OK}}}}
-			mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{AllowedDomains: tt.allowed})
+			mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{AllowedDomains: tt.allowed})
 			runDomainCase(t, tt, mw, header)
 		})
 	}

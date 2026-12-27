@@ -149,7 +149,7 @@ func TestMiddlewares_RefuseUnconfiguredServer(t *testing.T) {
 			return testKerberosAuthn(kp, h, ServerAuthOptions{})
 		}, "Negotiate " + token, func() int { return kp.calls }},
 		{"NTLM", func(h AuthErrorHandlers) func(http.Handler) http.Handler {
-			return ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), h, ServerAuthOptions{})
+			return negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, h, ServerAuthOptions{})
 		}, "NTLM " + token, func() int { return np.index }},
 	}
 	requests := map[string]func(header string) *http.Request{

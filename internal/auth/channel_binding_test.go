@@ -287,7 +287,7 @@ func TestChannelBinding_FailsClosedWithoutCertificate(t *testing.T) {
 	})
 	t.Run("NTLM", func(t *testing.T) {
 		np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}}}
-		mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
+		mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
 		req := onUnboundConn(httptest.NewRequest("GET", "/", nil))
 		req.Header.Set(authorization, "NTLM "+token)
 		rr := httptest.NewRecorder()
@@ -341,22 +341,23 @@ func TestChannelBinding_PassedToProviders(t *testing.T) {
 			t.Errorf("Kerberos mode %d: context released %d times, want 1", tt.mode, kp.context.releases)
 		}
 
-		nctx := &mockNtlmServerContext{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}
-		np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{nctx}}
-		rr = httptest.NewRecorder()
-		ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: tt.mode})(ok).ServeHTTP(rr, newReq("NTLM"))
-		if rr.Code != http.StatusOK {
-			t.Errorf("NTLM mode %d: status %d", tt.mode, rr.Code)
-		}
-		wantBuffers := uint32(1)
-		if tt.wantBound {
-			wantBuffers = 2
-		}
-		if nctx.inputBuffers != wantBuffers {
-			t.Errorf("NTLM mode %d: %d input buffers, want %d", tt.mode, nctx.inputBuffers, wantBuffers)
-		}
-		if np.flags != tt.wantFlags {
-			t.Errorf("NTLM mode %d: flags = %#x, want %#x", tt.mode, np.flags, tt.wantFlags)
+		// With NTLM allowed, every context may settle on NTLM, so each keeps
+		// replay detection even with binding off: under the NTLM scheme, and
+		// under Negotiate, which can carry raw NTLM or NTLM inside SPNEGO.
+		for _, scheme := range []string{ntlmScheme, negotiate} {
+			nctx := &mockNtlmServerContext{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}
+			np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{nctx}}
+			rr = httptest.NewRecorder()
+			negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: tt.mode})(ok).ServeHTTP(rr, newReq(scheme))
+			if rr.Code != http.StatusOK {
+				t.Errorf("KerberosOrNTLM, %s scheme, mode %d: status %d", scheme, tt.mode, rr.Code)
+			}
+			if tt.wantBound != bytes.Equal(nctx.cbt, wantCBT) || (!tt.wantBound && nctx.cbt != nil) {
+				t.Errorf("KerberosOrNTLM, %s scheme, mode %d: context got %d bytes of bindings", scheme, tt.mode, len(nctx.cbt))
+			}
+			if np.flags != tt.wantFlags {
+				t.Errorf("KerberosOrNTLM, %s scheme, mode %d: flags = %#x, want %#x", scheme, tt.mode, np.flags, tt.wantFlags)
+			}
 		}
 	}
 }
@@ -393,7 +394,7 @@ func TestChannelBinding_RealNTLMOverTLS(t *testing.T) {
 		t.Helper()
 		var user atomic.Value
 		user.Store("")
-		mw := ntlmAuthn(serverCreds, &defaultNtlmProvider{}, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: mode})
+		mw := negotiateAuthn(serverCreds, &defaultContextProvider{}, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: mode})
 		url, tr := bindingServer(t, serverCert, true, capture, mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			u, _ := r.Context().Value(ContextKeyUsername).(string)
 			user.Store(u)

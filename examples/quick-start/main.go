@@ -19,7 +19,7 @@ func main() {
 	serverAddr         := flag.String("server-addr",           "localhost:8443", "The address[:port] the server will listen on")
 	certSubject        := flag.String("cert-subject",          "localhost",      "The certificate's full Common Name or one of its DNS names (exact match, case-insensitive; run examples/list-certs to see the names in the store)")
 	certFromCurrentUser := flag.Bool("cert-from-current-user", false,            "Whether to pull the certificate from the CurrentUser store instead of LocalMachine")
-	useNTLM            := flag.Bool("use-ntlm",                false,            "Use NTLM instead of Kerberos (required for non-domain or localhost scenarios)")
+	useNTLM            := flag.Bool("use-ntlm",                false,            "Accept NTLM as well as Kerberos (required for non-domain or localhost scenarios)")
 	allowedDomains     := flag.String("allowed-domains",       "",               "Comma-separated domains users may authenticate from, e.g. \"CORP,corp.example.com\" (list both the NetBIOS and DNS forms). Empty accepts any trusted domain")
 	channelBinding     := flag.String("channel-binding",       "when-supported", "Bind authentication to the TLS channel to stop relayed logins: off, when-supported or required")
 	flag.Parse()

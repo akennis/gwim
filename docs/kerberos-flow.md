@@ -76,9 +76,9 @@ rather than on the first login.
    so the SPN clients ask for (`HTTP/host`, or `HOST/host` for a machine account) must be
    registered on this account.
 
-2. **The Kerberos middleware** is built around that handle. It holds a short-lived cache for
-   handshakes that need more than one leg; when an entry expires, its SSPI context is deleted. It
-   accepts only the `Kerberos` package.
+2. **The authentication middleware** is built around that handle. It holds a short-lived cache
+   for handshakes that need more than one leg; when an entry expires, its SSPI context is deleted.
+   By default it accepts only the `Kerberos` package; `WithNTLM` lets it accept `NTLM` too.
 
 3. **The TLS certificate.** `GetCertificateFuncExact` loads it from the Windows certificate store
    and returns a `GetCertificate` callback.

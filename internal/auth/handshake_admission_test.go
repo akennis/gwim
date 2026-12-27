@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/alexbrainman/sspi"
 	"github.com/patrickmn/go-cache"
@@ -54,21 +53,18 @@ func (c rigKerberosContext) PackageName() (string, error) { return kerberosPacka
 
 type rigNtlmContext struct{ *rigContext }
 
-func (c rigNtlmContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
-	in := inDesc.Buffers
-	token := string(unsafe.Slice(in.Buffer, in.BufferSize))
-	c.updating(token)
-	switch token {
+func (c rigNtlmContext) Update(token, _ []byte) (bool, []byte, error) {
+	c.updating(string(token))
+	switch string(token) {
 	case "done":
-		outDesc.Buffers.BufferSize = 0
-		return sspi.SEC_E_OK
+		return true, nil, nil
 	case "fail":
-		return errors.New("scripted failure")
+		return false, nil, errors.New("scripted failure")
 	}
-	outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
-	return sspi.SEC_I_CONTINUE_NEEDED
+	return false, []byte(fakeNtlmChallenge), nil
 }
 func (c rigNtlmContext) GetUsername() (string, error) { return `CORP\alice`, nil }
+func (c rigNtlmContext) PackageName() (string, error) { return ntlmPackage, nil }
 
 // rig is one middleware wired to fake contexts, recording each context it
 // starts and each OnAuthFailed error by connection.
@@ -93,13 +89,13 @@ func (rg *rig) newContext() *rigContext {
 	return c
 }
 
-func (rg *rig) NewServerContext(*sspi.Credentials, uint32) kerberosServerContext {
+func (rg *rig) NewServerContext(*sspi.Credentials, uint32) serverContext {
 	return rigKerberosContext{rg.newContext()}
 }
 
 type rigNtlmProvider struct{ *rig }
 
-func (p rigNtlmProvider) NewServerContext(*sspi.Credentials, uint32) ntlmServerContext {
+func (p rigNtlmProvider) NewServerContext(*sspi.Credentials, uint32) serverContext {
 	return rigNtlmContext{p.newContext()}
 }
 
@@ -128,10 +124,10 @@ func newRigWithCache(t *testing.T, kerberos bool, max int, sessions *cache.Cache
 	o := ServerAuthOptions{MaxPendingHandshakes: max}
 	ok := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 	if kerberos {
-		rg.h = kerberosAuthn(nil, rg, rg.sessions, kerberosPackage, rg.handlers(), o)(ok)
+		rg.h = negotiateAuthn(nil, rg, rg.sessions, KerberosOnly, rg.handlers(), o)(ok)
 		rg.request = func(id uint64, token string) *http.Request { return negotiateRequest(token, id) }
 	} else {
-		rg.h = ntlmAuthn(nil, rigNtlmProvider{rg}, rg.sessions, rg.handlers(), o)(ok)
+		rg.h = negotiateAuthn(nil, rigNtlmProvider{rg}, rg.sessions, KerberosOrNTLM, rg.handlers(), o)(ok)
 		rg.request = func(id uint64, token string) *http.Request { return ntlmRequest(id, token) }
 	}
 	return rg
