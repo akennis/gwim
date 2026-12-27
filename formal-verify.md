@@ -71,7 +71,7 @@ Write the assumptions down, then test the ones that can be tested:
   output buffer behaviour, channel-binding checks. Derived from the Win32
   documentation and the SAL annotations in `sspi.h`.
 - **Fault injection.** Wrappers around the existing seams
-  (`kerberosServerContext`, `ntlmServerContext`, `clientSecurityContext`,
+  (`serverContext`, `clientSecurityContext`,
   `ldapClient`, `winCertStore`) that enumerate every documented status code at
   every leg. The state space is small enough to cover exhaustively, which
   makes this bounded model checking by testing.

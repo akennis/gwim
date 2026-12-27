@@ -54,7 +54,7 @@ type scriptedKerberosProvider struct {
 	starts int
 }
 
-func (p *scriptedKerberosProvider) NewServerContext(*sspi.Credentials, uint32) kerberosServerContext {
+func (p *scriptedKerberosProvider) NewServerContext(*sspi.Credentials, uint32) serverContext {
 	p.starts++
 	return p.ctx
 }
@@ -179,7 +179,7 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 		rawNTLM bool
 		refusal error
 	}
-	run := func(t *testing.T, wantPackage string) (result, error) {
+	run := func(t *testing.T, accepted AcceptedPackages) (result, error) {
 		var n atomic.Int32
 		var mu sync.Mutex
 		var res result
@@ -198,7 +198,7 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 				inner(w, r, err)
 			}
 		}
-		mw := kerberosAuthn(serverCreds, &defaultKerberosProvider{}, cache.New(time.Minute, 2*time.Minute), wantPackage, handlers, ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
+		mw := negotiateAuthn(serverCreds, &defaultContextProvider{}, cache.New(time.Minute, 2*time.Minute), accepted, handlers, ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
 		inner := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			u, _ := r.Context().Value(ContextKeyUsername).(string)
 			d, _ := r.Context().Value(ContextKeyUserDomain).(string)
@@ -231,12 +231,12 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 
 	// Find out what the loopback negotiates by accepting anything once.
 	pkg := probeLoopbackPackage(t, serverCreds, clientCreds)
-	if strings.EqualFold(pkg, kerberosPackage) {
-		t.Skip("Negotiate settles on Kerberos on this loopback; the multi-leg path is not exercised")
+	if !strings.EqualFold(pkg, ntlmPackage) {
+		t.Skipf("Negotiate settles on %s on this loopback, not NTLM; the multi-leg path is not exercised", pkg)
 	}
 
-	t.Run("AcceptedPackage", func(t *testing.T) {
-		res, err := run(t, pkg)
+	t.Run("NTLMAllowed", func(t *testing.T) {
+		res, err := run(t, KerberosOrNTLM)
 		if err != nil {
 			t.Fatalf("request failed: %v", err)
 		}
@@ -248,7 +248,7 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 		}
 	})
 	t.Run("KerberosRequired", func(t *testing.T) {
-		res, err := run(t, kerberosPackage)
+		res, err := run(t, KerberosOnly)
 		if err == nil && res.status != http.StatusUnauthorized {
 			t.Fatalf("status %d, want 401 for a %s handshake", res.status, pkg)
 		}
@@ -280,7 +280,7 @@ func probeLoopbackPackage(t *testing.T, serverCreds, clientCreds *sspi.Credentia
 		t.Skipf("cannot start a client context: %v", err)
 	}
 	defer cc.Release()
-	sc := (&defaultKerberosProvider{}).NewServerContext(serverCreds, sspi.ASC_REQ_CONNECTION)
+	sc := (&defaultContextProvider{}).NewServerContext(serverCreds, sspi.ASC_REQ_CONNECTION)
 	defer sc.Release()
 	for i := 0; i < 6; i++ {
 		done, out, err := sc.Update(token, nil)

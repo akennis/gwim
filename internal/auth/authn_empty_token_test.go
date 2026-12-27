@@ -35,7 +35,7 @@ func TestEmptyToken_RejectedBeforeSSPI(t *testing.T) {
 	for _, h := range ntlmHeaders {
 		t.Run(fmt.Sprintf("NTLM %q", strings.TrimPrefix(h, "NTLM ")), func(t *testing.T) {
 			np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}}}
-			mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{})
+			mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 			req := httptest.NewRequest("GET", "/", nil)
 			req.Header.Set(authorization, h)
 			req = onConn(req, 7)
@@ -67,7 +67,7 @@ func TestEmptyToken_RejectedBeforeSSPI(t *testing.T) {
 // 400 rather than panic and drop the connection.
 func TestEmptyToken_OverRealConnection(t *testing.T) {
 	np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}}}
-	mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{})
+	mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 	srv := httptest.NewUnstartedServer(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("next handler reached")
 	})))

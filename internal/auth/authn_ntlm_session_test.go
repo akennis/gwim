@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,7 +45,7 @@ func TestNtlmAuthn_ContextReleasedExactlyOnce(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			authCache := cache.New(time.Minute, time.Minute)
 			np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{tt.ctx}}
-			h := ntlmAuthn(nil, np, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})(ok)
+			h := negotiateAuthn(nil, np, authCache, KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})(ok)
 
 			var rr *httptest.ResponseRecorder
 			for i := 0; i < tt.requests; i++ {
@@ -71,7 +72,7 @@ func TestNtlmAuthn_ContextReleasedExactlyOnce(t *testing.T) {
 func TestNtlmAuthn_AbandonedHandshakeReleasedOnExpiry(t *testing.T) {
 	ctx := &lockedNtlmContext{results: []error{sspi.SEC_I_CONTINUE_NEEDED}}
 	authCache := cache.New(5*time.Millisecond, 5*time.Millisecond)
-	h := ntlmAuthn(nil, &fixedNtlmProvider{ctx: ctx}, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})(
+	h := negotiateAuthn(nil, &fixedNtlmProvider{ctx: ctx}, authCache, KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 
 	h.ServeHTTP(httptest.NewRecorder(), ntlmRequest(9, "leg0"))
@@ -106,20 +107,29 @@ func (c *lockedNtlmContext) enter() {
 	time.Sleep(time.Millisecond) // widen any overlap
 }
 
-func (c *lockedNtlmContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
+func (c *lockedNtlmContext) Update(_, _ []byte) (bool, []byte, error) {
 	c.enter()
 	defer c.inUse.Add(-1)
-	outDesc.Buffers.BufferSize = 0
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.next >= len(c.results) {
-		return sspi.SEC_E_LOGON_DENIED
+		return false, nil, sspi.SEC_E_LOGON_DENIED
 	}
 	c.next++
-	if c.results[c.next-1] == sspi.SEC_I_CONTINUE_NEEDED {
-		outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
+	switch r := c.results[c.next-1]; r {
+	case sspi.SEC_E_OK:
+		return true, nil, nil
+	case sspi.SEC_I_CONTINUE_NEEDED:
+		return false, []byte(fakeNtlmChallenge), nil
+	default:
+		return false, nil, r
 	}
-	return c.results[c.next-1]
+}
+
+func (c *lockedNtlmContext) PackageName() (string, error) {
+	c.enter()
+	defer c.inUse.Add(-1)
+	return ntlmPackage, nil
 }
 
 func (c *lockedNtlmContext) GetUsername() (string, error) {
@@ -137,11 +147,11 @@ func (c *lockedNtlmContext) Release() error {
 }
 
 type fixedNtlmProvider struct {
-	ctx     ntlmServerContext
+	ctx     serverContext
 	created atomic.Int32
 }
 
-func (p *fixedNtlmProvider) NewServerContext(*sspi.Credentials, uint32) ntlmServerContext {
+func (p *fixedNtlmProvider) NewServerContext(*sspi.Credentials, uint32) serverContext {
 	p.created.Add(1)
 	return p.ctx
 }
@@ -153,7 +163,7 @@ func TestNtlmAuthn_ConcurrentRequestsOnOneSession(t *testing.T) {
 		ctx := &lockedNtlmContext{results: []error{sspi.SEC_I_CONTINUE_NEEDED, sspi.SEC_E_OK}}
 		authCache := cache.New(time.Minute, time.Minute)
 		var served atomic.Int32
-		h := ntlmAuthn(nil, &fixedNtlmProvider{ctx: ctx}, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})(
+		h := negotiateAuthn(nil, &fixedNtlmProvider{ctx: ctx}, authCache, KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})(
 			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { served.Add(1) }))
 
 		// First leg leaves the session in the cache.
@@ -188,8 +198,8 @@ func TestNtlmAuthn_HTTP2(t *testing.T) {
 		r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/2.0", 2, 0
 		return r
 	}
-	newHandler := func(np ntlmProvider, next http.Handler) http.Handler {
-		return ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), DefaultAuthErrorHandlers(), ServerAuthOptions{})(next)
+	newHandler := func(np contextProvider, next http.Handler) http.Handler {
+		return negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})(next)
 	}
 	unreachable := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("next handler reached") })
 
@@ -210,8 +220,8 @@ func TestNtlmAuthn_HTTP2(t *testing.T) {
 	t.Run("ChallengeStillSent", func(t *testing.T) {
 		rr := httptest.NewRecorder()
 		newHandler(&fixedNtlmProvider{}, unreachable).ServeHTTP(rr, asHTTP2(onConn(httptest.NewRequest("GET", "/", nil), 3)))
-		if rr.Code != http.StatusUnauthorized || rr.Header().Get(wwwAuthenticate) != ntlmScheme {
-			t.Errorf("status = %d, %s = %q; want 401 and the NTLM challenge", rr.Code, wwwAuthenticate, rr.Header().Get(wwwAuthenticate))
+		if got := rr.Header().Values(wwwAuthenticate); rr.Code != http.StatusUnauthorized || !slices.Equal(got, []string{negotiate, ntlmScheme}) {
+			t.Errorf("status = %d, %s = %q; want 401 and the Negotiate and NTLM challenges", rr.Code, wwwAuthenticate, got)
 		}
 	})
 	t.Run("ResumedSessionUnaffected", func(t *testing.T) {
@@ -241,7 +251,7 @@ func TestNtlmAuthn_NameFailureIsIdentityError(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 		},
 	}
-	mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), h, ServerAuthOptions{})
+	mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, h, ServerAuthOptions{})
 	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("handler reached without an identity")
 	}))

@@ -146,7 +146,7 @@ var identityErrorTeapot = AuthErrorHandlers{OnIdentityError: func(w http.Respons
 func TestKerberosAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 	for _, principal := range []string{`CORP\`, "@CORP.EXAMPLE.COM"} {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: principal}, authDone: true}
-		mw := kerberosAuthn(nil, kp, cache.New(time.Minute, time.Minute), kerberosPackage, identityErrorTeapot, ServerAuthOptions{})
+		mw := negotiateAuthn(nil, kp, cache.New(time.Minute, time.Minute), KerberosOnly, identityErrorTeapot, ServerAuthOptions{})
 		req := onConn(httptest.NewRequest("GET", "/", nil), 1)
 		req.Header.Set(authorization, negotiateHeader("token"))
 		rr := httptest.NewRecorder()
@@ -159,7 +159,7 @@ func TestKerberosAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 
 func TestNtlmAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 	np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{{username: `CORP\`, updateErrs: []error{sspi.SEC_E_OK}}}}
-	mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), identityErrorTeapot, ServerAuthOptions{})
+	mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, identityErrorTeapot, ServerAuthOptions{})
 	req := onConn(httptest.NewRequest("GET", "/", nil), 1)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
 	rr := httptest.NewRecorder()
@@ -175,7 +175,7 @@ func TestNtlmAuthn_PrincipalWithoutUserRefused(t *testing.T) {
 func TestNtlmAuthn_ContinueWithoutChallengeRefused(t *testing.T) {
 	sc := &mockNtlmServerContext{updateErrs: []error{sspi.SEC_I_CONTINUE_NEEDED}, noChallenge: true}
 	np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{sc}}
-	mw := ntlmAuthn(nil, np, cache.New(time.Minute, time.Minute), AuthErrorHandlers{}, ServerAuthOptions{})
+	mw := negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, AuthErrorHandlers{}, ServerAuthOptions{})
 	req := httptest.NewRequest("GET", "/", nil)
 	req = onConn(req, 7)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
@@ -197,7 +197,7 @@ func TestNtlmAuthn_ContinueWithoutChallengeRefused(t *testing.T) {
 // A provider that hands back no context is a bug in this package; the
 // request fails closed with an internal error instead of crashing.
 func TestNtlmAuthn_MissingContextFailsClosed(t *testing.T) {
-	mw := ntlmAuthn(nil, &mockNtlmProvider{}, cache.New(time.Minute, time.Minute), AuthErrorHandlers{}, ServerAuthOptions{})
+	mw := negotiateAuthn(nil, &mockNtlmProvider{}, cache.New(time.Minute, time.Minute), KerberosOrNTLM, AuthErrorHandlers{}, ServerAuthOptions{})
 	req := onConn(httptest.NewRequest("GET", "/", nil), 7)
 	req.Header.Set(authorization, ntlmSpc+base64.StdEncoding.EncodeToString([]byte("token")))
 	rr := httptest.NewRecorder()
@@ -481,7 +481,7 @@ func FuzzKerberosAuthnIdentity(f *testing.F) {
 	opts := ServerAuthOptions{AllowedDomains: []string{"corp.example.com", "CORP"}}
 	f.Fuzz(func(t *testing.T, header, principal string) {
 		kp := &mockKerberosProvider{context: &mockKerberosServerContext{username: principal}, authDone: true}
-		mw := kerberosAuthn(nil, kp, cache.New(time.Minute, time.Minute), kerberosPackage, AuthErrorHandlers{}, opts)
+		mw := negotiateAuthn(nil, kp, cache.New(time.Minute, time.Minute), KerberosOnly, AuthErrorHandlers{}, opts)
 		req := httptest.NewRequest("GET", "/", nil)
 		req.Header.Set(authorization, header)
 		reached := false

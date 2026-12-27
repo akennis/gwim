@@ -22,7 +22,7 @@ func main() {
 	serverAddr := flag.String("server-addr", "localhost:8443", "The address[:port] the server will listen on")
 	certSubject := flag.String("cert-subject", "localhost", "The certificate's full Common Name or one of its DNS names (exact match, case-insensitive; run examples/list-certs to see the names in the store)")
 	certFromCurrentUser := flag.Bool("cert-from-current-user", false, "Whether to pull the certificate from the CurrentUser store instead of LocalMachine")
-	useNTLM := flag.Bool("use-ntlm", false, "Use NTLM instead of Kerberos for authentication (required for non-domain or localhost scenarios)")
+	useNTLM := flag.Bool("use-ntlm", false, "Accept NTLM as well as Kerberos for authentication (required for non-domain or localhost scenarios)")
 	ldapAddress := flag.String("ldap-address", "", "The address of the LDAP server")
 	ldapUsersDN := flag.String("ldap-users-dn", "", "The DN for users in the LDAP server")
 	ldapServiceAccountSPN := flag.String("ldap-service-account-spn", "", "The SPN for the service account in the LDAP server")

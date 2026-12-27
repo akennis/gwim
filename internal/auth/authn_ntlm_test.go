@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,33 +18,41 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
-// mockNtlmServerContext implements ntlmServerContext
+// mockNtlmServerContext implements serverContext for an NTLM handshake.
+// Each Update answers with the next of updateErrs, read as the SSPI status:
+// SEC_E_OK completes the handshake, SEC_I_CONTINUE_NEEDED continues it,
+// anything else fails it.
 type mockNtlmServerContext struct {
 	username      string
 	updateErrs    []error
-	noChallenge   bool // continue without writing a CHALLENGE, as SSPI never should
+	noChallenge   bool // continue without a CHALLENGE, as SSPI never should
 	updateIndex   int
 	releaseCalled bool
 	releases      int
-	inputBuffers  uint32 // buffers in the most recent Update input
+	cbt           []byte // channel bindings of the most recent Update
 }
 
-func (m *mockNtlmServerContext) Update(outDesc, inDesc *sspi.SecBufferDesc) error {
-	m.inputBuffers = inDesc.BuffersCount
-	if outDesc != nil && outDesc.Buffers != nil {
-		outDesc.Buffers.BufferSize = 0
-	}
+func (m *mockNtlmServerContext) Update(_, cbt []byte) (bool, []byte, error) {
+	m.cbt = cbt
 	if m.updateIndex >= len(m.updateErrs) {
-		return fmt.Errorf("too many Update calls")
+		return false, nil, fmt.Errorf("too many Update calls")
 	}
 	err := m.updateErrs[m.updateIndex]
 	m.updateIndex++
-	if err == sspi.SEC_I_CONTINUE_NEEDED && !m.noChallenge && outDesc != nil && outDesc.Buffers != nil {
+	switch err {
+	case sspi.SEC_E_OK:
+		return true, nil, nil
+	case sspi.SEC_I_CONTINUE_NEEDED:
+		if m.noChallenge {
+			return false, nil, nil
+		}
 		// Real NTLM always answers a NEGOTIATE with a CHALLENGE message.
-		outDesc.Buffers.BufferSize = uint32(len(fakeNtlmChallenge))
+		return false, []byte(fakeNtlmChallenge), nil
 	}
-	return err
+	return false, nil, err
 }
+
+func (m *mockNtlmServerContext) PackageName() (string, error) { return ntlmPackage, nil }
 
 // fakeNtlmChallenge stands in for the CHALLENGE message a continuing NTLM
 // leg produces; the mocks only report its length.
@@ -62,14 +71,14 @@ func (m *mockNtlmServerContext) GetUsername() (string, error) {
 	return m.username, nil
 }
 
-// mockNtlmProvider implements ntlmProvider
+// mockNtlmProvider implements contextProvider
 type mockNtlmProvider struct {
 	contexts []*mockNtlmServerContext
 	index    int
 	flags    uint32 // flags of the most recent NewServerContext call
 }
 
-func (m *mockNtlmProvider) NewServerContext(creds *sspi.Credentials, flags uint32) ntlmServerContext {
+func (m *mockNtlmProvider) NewServerContext(creds *sspi.Credentials, flags uint32) serverContext {
 	m.flags = flags
 	if m.index >= len(m.contexts) {
 		return nil
@@ -176,7 +185,7 @@ func TestNtlmAuthn(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			authCache := cache.New(1*time.Minute, 2*time.Minute)
-			handler := ntlmAuthn(nil, tt.mockProvider, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})
+			handler := negotiateAuthn(nil, tt.mockProvider, authCache, KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 			nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				username, _ := r.Context().Value(ContextKeyUsername).(string)
 				if username != tt.expectedUser {
@@ -218,8 +227,9 @@ func TestNtlmAuthn(t *testing.T) {
 			}
 
 			if tt.expectWWWAuth {
-				if rr.Header().Get(wwwAuthenticate) != ntlmScheme {
-					t.Errorf("Expected %s header %q, got %q", wwwAuthenticate, ntlmScheme, rr.Header().Get(wwwAuthenticate))
+				// Kerberos is offered first; NTLM is the fallback.
+				if got := rr.Header().Values(wwwAuthenticate); !slices.Equal(got, []string{negotiate, ntlmScheme}) {
+					t.Errorf("Expected %s headers %q, got %q", wwwAuthenticate, []string{negotiate, ntlmScheme}, got)
 				}
 			}
 		})
@@ -236,7 +246,7 @@ func TestNtlmAuthn_CustomHandlers(t *testing.T) {
 
 	t.Run("OnGeneralError_Catchall", func(t *testing.T) {
 		authCache := cache.New(1*time.Minute, 2*time.Minute)
-		handler := ntlmAuthn(nil, nil, authCache, opts, ServerAuthOptions{})
+		handler := negotiateAuthn(nil, nil, authCache, KerberosOrNTLM, opts, ServerAuthOptions{})
 		req := onConn(httptest.NewRequest("GET", "http://example.com/foo", nil), 1)
 		rr := httptest.NewRecorder()
 
@@ -255,9 +265,9 @@ func TestNtlmAuthn_CacheEviction(t *testing.T) {
 	authCache := cache.New(1*time.Millisecond, 1*time.Millisecond)
 
 	// Setup eviction callback
-	ntlmAuthn(nil, &fixedNtlmProvider{ctx: mockCtx}, authCache, DefaultAuthErrorHandlers(), ServerAuthOptions{})
+	negotiateAuthn(nil, &fixedNtlmProvider{ctx: mockCtx}, authCache, KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 
-	authCache.Set("N123", &ntlmSession{ctx: mockCtx}, cache.DefaultExpiration)
+	authCache.Set(handshakeSessionID(123), &handshakeSession{ctx: mockCtx, scheme: ntlmScheme}, cache.DefaultExpiration)
 
 	// Wait for eviction
 	deadline := time.Now().Add(2 * time.Second)

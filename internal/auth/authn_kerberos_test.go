@@ -17,7 +17,7 @@ import (
 	"github.com/patrickmn/go-cache"
 )
 
-// mockKerberosServerContext implements kerberosServerContext
+// mockKerberosServerContext implements serverContext
 type mockKerberosServerContext struct {
 	username string
 	err      error
@@ -35,7 +35,7 @@ func (m *mockKerberosServerContext) GetUsername() (string, error) {
 	return m.username, m.err
 }
 
-// mockKerberosProvider implements kerberosProvider. Every context it starts
+// mockKerberosProvider implements contextProvider. Every context it starts
 // answers each token with authDone, out and err; context supplies the
 // identity and counts releases.
 type mockKerberosProvider struct {
@@ -49,7 +49,7 @@ type mockKerberosProvider struct {
 	flags    uint32 // flags of the most recent context
 }
 
-func (m *mockKerberosProvider) NewServerContext(creds *sspi.Credentials, flags uint32) kerberosServerContext {
+func (m *mockKerberosProvider) NewServerContext(creds *sspi.Credentials, flags uint32) serverContext {
 	m.calls++
 	m.flags = flags
 	c := m.context
@@ -86,8 +86,8 @@ func withIdentity(ctx context.Context, username, domain string) context.Context 
 
 // testKerberosAuthn builds the Kerberos middleware around kp with a fresh
 // session cache, accepting only Kerberos.
-func testKerberosAuthn(kp kerberosProvider, h AuthErrorHandlers, o ServerAuthOptions) func(http.Handler) http.Handler {
-	return kerberosAuthn(nil, kp, cache.New(time.Minute, 2*time.Minute), kerberosPackage, h, o)
+func testKerberosAuthn(kp contextProvider, h AuthErrorHandlers, o ServerAuthOptions) func(http.Handler) http.Handler {
+	return negotiateAuthn(nil, kp, cache.New(time.Minute, 2*time.Minute), KerberosOnly, h, o)
 }
 
 func TestKerberosAuthn(t *testing.T) {

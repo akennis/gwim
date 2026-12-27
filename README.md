@@ -150,7 +150,7 @@ router.Use(sspiProvider.Middleware)
 
 | Option | Description |
 |---|---|
-| `WithNTLM()` | Use NTLM instead of Kerberos. Required for non-domain or localhost scenarios. |
+| `WithNTLM()` | Accept NTLM as well as Kerberos: the server offers both the `Negotiate` and `NTLM` schemes, and clients that can use Kerberos still do. Required for non-domain or localhost scenarios. Without it (the default) only Kerberos is accepted. |
 | `WithSSPIErrorHandlers(h AuthErrorHandlers)` | Override default error responses. |
 | `WithChannelBinding(mode ChannelBindingMode)` | Bind each authentication to the TLS connection it arrived on, so a login captured elsewhere cannot be relayed to this server. On by default (`ChannelBindingWhenSupported`); pass `ChannelBindingOff` to turn it off. See below. |
 | `WithMaxPendingHandshakes(n int)` | Cap the logins kept between legs (every NTLM login, and the rare Kerberos one that needs a second leg); default `DefaultMaxPendingHandshakes`, 10000. Each holds a Windows security context that any client can open before authenticating. When the cap is full, a new login replaces the longest-waiting one if that has expired or waited over a second for its next leg; otherwise it is refused through `OnAuthFailed` with `gwim.ErrTooManyHandshakes`. Logins that finish in one leg are never refused. |
@@ -168,7 +168,7 @@ router.Use(sspiProvider.Middleware)
 **Lifecycle:** Call `sspiProvider.Close()` on server shutdown to release Windows credential handles.
 
 > [!NOTE]
-> **Kerberos should be used in production** as it is significantly more secure. NTLM support is included only to facilitate local development where the developer is hitting the server from a browser on the same host (a scenario where Kerberos loopback authentication does not work). Without `WithNTLM` the middleware accepts Kerberos only: a Negotiate handshake that settles on NTLM is refused. A successful Kerberos response carries the server's mutual-authentication token in `WWW-Authenticate`, so clients can verify the server.
+> **Kerberos should be used in production** as it is significantly more secure. NTLM support is included only to facilitate local development where the developer is hitting the server from a browser on the same host (a scenario where Kerberos loopback authentication does not work). Without `WithNTLM` the middleware accepts Kerberos only: it offers only the `Negotiate` scheme, refuses a raw NTLM token at once, and refuses a Negotiate handshake that settles on NTLM (or on any package but Kerberos). Leave `WithNTLM` out wherever Kerberos must be required. With it, a handshake must still end in Kerberos or NTLM; any other package Negotiate might settle on is refused. A successful Kerberos response carries the server's mutual-authentication token in `WWW-Authenticate`, so clients can verify the server.
 
 #### `ConfigureServer` (required)
 
@@ -200,7 +200,7 @@ go http.ListenAndServe(":80", http.HandlerFunc(func(w http.ResponseWriter, r *ht
 }))
 ```
 
-**NTLM and HTTP/2:** NTLM tokens are only accepted over HTTP/1.x, because HTTP/2 multiplexes requests over one connection and a handshake cannot be tied to it. HTTP/2 can stay enabled on the server — the `WWW-Authenticate: NTLM` challenge is still sent over it, and browsers respond by repeating the request over HTTP/1.1. A client that sends an NTLM token over HTTP/2 gets an authentication failure (`OnAuthFailed`).
+**NTLM and HTTP/2:** NTLM tokens are only accepted over HTTP/1.x, because HTTP/2 multiplexes requests over one connection and a handshake cannot be tied to it. HTTP/2 can stay enabled on the server — the challenge is still sent over it, and browsers respond by repeating the request over HTTP/1.1. A client that sends an NTLM token over HTTP/2 gets an authentication failure (`OnAuthFailed`).
 
 #### `WithChannelBinding`
 
@@ -523,7 +523,7 @@ go test -tags gwim_contracts ./...
 go test -race -tags gwim_contracts ./...   # needs cgo and gcc
 ```
 
-The parsers that read untrusted input have fuzz targets: `FuzzSplitPrincipal`, `FuzzClientAuthChallenge`, `FuzzDomainRootDN`, and `FuzzKerberosAuthnIdentity`, which drives the Kerberos middleware with arbitrary headers and principals and checks that only a whole, allowed identity is ever handed on.
+The parsers that read untrusted input have fuzz targets: `FuzzSplitPrincipal`, `FuzzClientAuthChallenge`, `FuzzDomainRootDN`, and `FuzzKerberosAuthnIdentity`, which drives the authentication middleware with arbitrary headers and principals and checks that only a whole, allowed identity is ever handed on.
 
 ```powershell
 go test -tags gwim_contracts -run '^$' -fuzz '^FuzzKerberosAuthnIdentity$' -fuzztime 1m ./internal/auth

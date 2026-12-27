@@ -49,7 +49,7 @@ func newContinuingKerberosProvider() *continuingKerberosProvider {
 	return &continuingKerberosProvider{ctxs: make(chan *continuingKerberosContext, 100)}
 }
 
-func (p *continuingKerberosProvider) NewServerContext(*sspi.Credentials, uint32) kerberosServerContext {
+func (p *continuingKerberosProvider) NewServerContext(*sspi.Credentials, uint32) serverContext {
 	p.starts.Add(1)
 	c := &continuingKerberosContext{released: make(chan struct{})}
 	p.ctxs <- c
@@ -93,7 +93,7 @@ func TestKerberosAuthn_CapsPendingHandshakes(t *testing.T) {
 	kp := newContinuingKerberosProvider()
 	var failed error
 	sessions := cache.New(time.Minute, time.Minute)
-	h := kerberosAuthn(nil, kp, sessions, kerberosPackage, recordAuthFailed(&failed), ServerAuthOptions{MaxPendingHandshakes: 2})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := negotiateAuthn(nil, kp, sessions, KerberosOnly, recordAuthFailed(&failed), ServerAuthOptions{MaxPendingHandshakes: 2})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	for id := uint64(1); id <= 2; id++ {
 		rr := httptest.NewRecorder()
@@ -136,7 +136,7 @@ func TestNtlmAuthn_CapsPendingHandshakes(t *testing.T) {
 	}}
 	var failed error
 	authCache := cache.New(time.Minute, time.Minute)
-	h := ntlmAuthn(nil, np, authCache, recordAuthFailed(&failed), ServerAuthOptions{MaxPendingHandshakes: 1})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := negotiateAuthn(nil, np, authCache, KerberosOrNTLM, recordAuthFailed(&failed), ServerAuthOptions{MaxPendingHandshakes: 1})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, ntlmRequest(1, "negotiate"))
@@ -163,7 +163,7 @@ func TestKerberosAuthn_ReleasesHandshakeOnConnectionClose(t *testing.T) {
 	// Long expiry: only the connection closing can release the context in
 	// time.
 	sessions := cache.New(time.Hour, time.Hour)
-	mw := kerberosAuthn(nil, kp, sessions, kerberosPackage, DefaultAuthErrorHandlers(), ServerAuthOptions{})
+	mw := negotiateAuthn(nil, kp, sessions, KerberosOnly, DefaultAuthErrorHandlers(), ServerAuthOptions{})
 	srv := httptest.NewUnstartedServer(mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
 	if err := ConfigureServer(srv.Config, ChannelBindingOff); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestConfigureServer_ConnIDsUniqueAcrossServers(t *testing.T) {
 func TestKerberosAuthn_SharedAcrossServers(t *testing.T) {
 	kp := newContinuingKerberosProvider()
 	sessions := cache.New(time.Hour, time.Hour)
-	h := kerberosAuthn(nil, kp, sessions, kerberosPackage, DefaultAuthErrorHandlers(), ServerAuthOptions{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := negotiateAuthn(nil, kp, sessions, KerberosOnly, DefaultAuthErrorHandlers(), ServerAuthOptions{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	start := func() *httptest.Server {
 		srv := httptest.NewUnstartedServer(h)
 		if err := ConfigureServer(srv.Config, ChannelBindingOff); err != nil {
@@ -418,7 +418,7 @@ func TestConfigureServer_ValueConnection(t *testing.T) {
 func TestKerberosAuthn_RawNTLMDropsKeptHandshake(t *testing.T) {
 	kp := newContinuingKerberosProvider()
 	sessions := cache.New(time.Hour, time.Hour)
-	h := kerberosAuthn(nil, kp, sessions, kerberosPackage, DefaultAuthErrorHandlers(), ServerAuthOptions{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	h := negotiateAuthn(nil, kp, sessions, KerberosOnly, DefaultAuthErrorHandlers(), ServerAuthOptions{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	h.ServeHTTP(httptest.NewRecorder(), negotiateRequest("first", 1))
 	if sessions.ItemCount() != 1 {
 		t.Fatalf("%d handshakes kept, want 1", sessions.ItemCount())
