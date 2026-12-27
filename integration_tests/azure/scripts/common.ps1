@@ -1,5 +1,5 @@
 # Prepended by gwim-it.ps1 to every Windows script, after "param([string]$Config)".
-# $Config is base64 JSON: containerUrl, sas, password, dcIp and webIp.
+# $Config is base64 JSON: containerUrl, sas, password, dcIp, webIp and logTokens.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 trap {
@@ -71,7 +71,8 @@ function Start-AsDomainUser([string]$Name, [string]$Sam, [string]$CommandLine) {
 }
 
 # Runs each suite (name, user, run) as its user, one at a time, uploads its log
-# to results/, and prints one line for it. Sets $failedSuites to how many
+# to results/, and prints one line for it. A suite may also have before and
+# after: script blocks run as SYSTEM around it, after even if it fails. Sets $failedSuites to how many
 # failed: a return value would take in everything it prints.
 #
 # A suite passes only with exit code 0, at least one passed test and no skipped
@@ -82,13 +83,18 @@ function Invoke-Suites([object[]]$Suites) {
     $lines = @()
     $script:failedSuites = 0
     foreach ($s in $Suites) {
-        Start-AsDomainUser $s.name $s.user $s.run
         $log = "$work\logs\$($s.name).log"
         $code = 'timeout'
         try {
+            if ($s.before) { & $s.before }
+            Start-AsDomainUser $s.name $s.user $s.run
             Wait-Until $s.name -Seconds 300 { Get-Content "$work\logs\$($s.name).exit" }
             $code = "$(Get-Content "$work\logs\$($s.name).exit")".Trim()
-        } catch { Stop-ScheduledTask -TaskName $s.name }
+        } catch {
+            Stop-ScheduledTask -TaskName $s.name -ErrorAction SilentlyContinue
+        } finally {
+            if ($s.after) { & $s.after }
+        }
 
         $text = if (Test-Path $log) { @(Get-Content $log) } else { @() }
         $skips = @($text -match '--- SKIP').Count

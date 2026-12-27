@@ -5,8 +5,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/asn1"
 	"encoding/base64"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 )
@@ -92,5 +94,27 @@ func TestRequestMechanism(t *testing.T) {
 		if got := requestMechanism(r); got != tt.want {
 			t.Errorf("requestMechanism(%q) = %q, want %q", tt.header, got, tt.want)
 		}
+	}
+}
+
+func TestObserveTokens(t *testing.T) {
+	apReq := gssToken(t, oidKRB5, []byte{0x01, 0x00})
+	var seen observed
+	handler := observeTokens(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = requestObserved(r)
+		w.Header().Set("WWW-Authenticate", "Negotiate oRQwEqADCgEAoQsGCSqGSIb3EgECAg==")
+		w.WriteHeader(http.StatusOK)
+	}), true)
+
+	r := httptest.NewRequest("GET", "/whoami", nil)
+	r.Header.Set("Authorization", "Negotiate "+base64.StdEncoding.EncodeToString(apReq))
+	handler.ServeHTTP(httptest.NewRecorder(), r)
+	if seen.mechanism != mechKerberos || !bytes.Equal(seen.token, apReq) {
+		t.Errorf("observed %q with token %x, want Kerberos with %x", seen.mechanism, seen.token, apReq)
+	}
+
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/whoami", nil))
+	if seen.mechanism != mechNone || seen.token != nil {
+		t.Errorf("observed %q with token %x for a request with no token, want none", seen.mechanism, seen.token)
 	}
 }

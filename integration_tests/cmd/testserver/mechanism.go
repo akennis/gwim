@@ -9,7 +9,9 @@ import (
 	"context"
 	"encoding/asn1"
 	"encoding/base64"
+	"fmt"
 	"net/http"
+	"os"
 	"strings"
 )
 
@@ -116,35 +118,96 @@ func oidMechanism(oid asn1.ObjectIdentifier) string {
 	return mechUnknown
 }
 
+// requestToken returns the scheme and token of the request's Authorization
+// header, when it carries a Negotiate or NTLM token.
+func requestToken(r *http.Request) (scheme string, token []byte, ok bool) {
+	scheme, encoded, found := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !found || !strings.EqualFold(scheme, "Negotiate") && !strings.EqualFold(scheme, "NTLM") {
+		return "", nil, false
+	}
+	token, err := base64.StdEncoding.DecodeString(strings.TrimSpace(encoded))
+	if err != nil {
+		return scheme, nil, true
+	}
+	return scheme, token, true
+}
+
 // requestMechanism names the mechanism of the request's Authorization header,
 // or "none" when it carries no Negotiate or NTLM token.
 func requestMechanism(r *http.Request) string {
-	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !ok || !strings.EqualFold(scheme, "Negotiate") && !strings.EqualFold(scheme, "NTLM") {
+	_, token, ok := requestToken(r)
+	if !ok {
 		return mechNone
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(token))
-	if err != nil {
+	if token == nil {
 		return mechUnknown
 	}
-	return tokenMechanism(raw)
+	return tokenMechanism(token)
 }
 
-type mechanismKey struct{}
+// observed is what the server received in a request's Authorization header.
+type observed struct {
+	mechanism string
+	token     []byte // nil when the request carried none
+}
 
-// recordMechanism notes the mechanism of each request's token before gwim
-// sees it, for /whoami to report. It goes outside the gwim middleware, whose
-// requests derive from this one's context.
-func recordMechanism(next http.Handler) http.Handler {
+type observedKey struct{}
+
+// observeTokens notes the token each request carries before gwim sees it,
+// for /whoami and the error pages to report, and logs its mechanism. It goes
+// outside the gwim middleware, whose requests derive from this one's context.
+//
+// With logTokens it also logs every token in full, the server's replies
+// included: the way to capture real browser tokens as test fixtures. Lab
+// only: a token is a credential for as long as it is valid.
+func observeTokens(next http.Handler, logTokens bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := context.WithValue(r.Context(), mechanismKey{}, requestMechanism(r))
-		next.ServeHTTP(w, r.WithContext(ctx))
+		o := observed{mechanism: requestMechanism(r)}
+		if scheme, token, ok := requestToken(r); ok {
+			o.token = token
+			fmt.Fprintf(os.Stderr, "TestServer: %s %s %s from %s: %s token, %s, %d bytes\n",
+				r.Proto, r.Method, r.URL.Path, r.RemoteAddr, scheme, o.mechanism, len(token))
+			if logTokens {
+				fmt.Fprintf(os.Stderr, "TestServer: client token %s %s\n", scheme, base64.StdEncoding.EncodeToString(token))
+			}
+		}
+		if logTokens {
+			w = &replyLogger{ResponseWriter: w}
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), observedKey{}, o)))
 	})
 }
 
-func recordedMechanism(r *http.Request) string {
-	if m, ok := r.Context().Value(mechanismKey{}).(string); ok {
-		return m
+func requestObserved(r *http.Request) observed {
+	if o, ok := r.Context().Value(observedKey{}).(observed); ok {
+		return o
 	}
-	return mechNone
+	return observed{mechanism: mechNone}
+}
+
+func recordedMechanism(r *http.Request) string { return requestObserved(r).mechanism }
+
+// replyLogger logs the token in each WWW-Authenticate header the server sends.
+type replyLogger struct {
+	http.ResponseWriter
+	logged bool
+}
+
+func (l *replyLogger) WriteHeader(status int) {
+	if !l.logged {
+		l.logged = true
+		for _, v := range l.Header().Values("WWW-Authenticate") {
+			if scheme, token, ok := strings.Cut(v, " "); ok {
+				fmt.Fprintf(os.Stderr, "TestServer: server token %d %s %s\n", status, scheme, token)
+			}
+		}
+	}
+	l.ResponseWriter.WriteHeader(status)
+}
+
+func (l *replyLogger) Write(b []byte) (int, error) {
+	if !l.logged {
+		l.WriteHeader(http.StatusOK)
+	}
+	return l.ResponseWriter.Write(b)
 }

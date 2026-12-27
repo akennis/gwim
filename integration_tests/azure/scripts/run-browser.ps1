@@ -22,7 +22,10 @@ Set-ItemProperty $map '*' 1 -Type DWord
 # the Windows default, set so nothing else can change it.
 $null = New-Item -Force "$ie\Zones\1"
 Set-ItemProperty "$ie\Zones\1" '1A00' 0x20000 -Type DWord
-Remove-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' AuthServerAllowlist -ErrorAction SilentlyContinue
+$edgePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+Remove-ItemProperty $edgePolicy AuthServerAllowlist -ErrorAction SilentlyContinue
+# Set only for the NTLM fallback suite, below; gone if a run was cut short.
+Remove-ItemProperty $edgePolicy EnableAuthNegotiatePort -ErrorAction SilentlyContinue
 # Settings an earlier version of this script made, which Windows ignored.
 Remove-ItemProperty $ie Security_HKLM_only -ErrorAction SilentlyContinue
 Remove-Item "$ie\ZoneMapKey" -Recurse -ErrorAction SilentlyContinue
@@ -98,7 +101,7 @@ $node = "$nodeDir\node.exe"
 # playwright-core is the library alone: it downloads no browser.
 $browserDir = "$work\browser"
 $null = New-Item -ItemType Directory -Force $browserDir
-foreach ($f in 'package.json', 'package-lock.json', 'edge-login.mjs') { $null = Get-Blob "browser/$f" $browserDir }
+foreach ($f in 'package.json', 'package-lock.json', 'edge-login.mjs', 'auth-policy.ps1') { $null = Get-Blob "browser/$f" $browserDir }
 # Through cmd, which merges stderr: Windows PowerShell would turn each npm
 # warning on stderr into an error, and stop. No path under $work has a space,
 # so none needs quotes, which cmd /c would mangle.
@@ -123,10 +126,21 @@ Write-Output "Edge $((Get-Item $edge).VersionInfo.ProductVersion), Node.js $node
 
 # --- The suite ------------------------------------------------------------
 # As alice, in a batch logon of her own, like the suites on cli01: Edge uses
-# that logon's Kerberos credentials. The test also lists the logon's tickets.
+# that logon's Kerberos credentials, and the test checks and purges that
+# logon's tickets. --use-system-ca: the replay test connects from Node.js,
+# which then trusts the lab's root as Windows does.
+$test = "`"$node`" --use-system-ca browser\edge-login.mjs --server-url $target --edge `"$edge`" --user alice --realm $($lab.domain)"
 $suites = @(
-    @{ name = 'browser-edge'; user = 'alice'
-        run = "`"$node`" browser\edge-login.mjs --server-url $target --edge `"$edge`" --user alice --realm $($lab.domain)" }
+    @{ name = 'browser-edge'; user = 'alice'; run = $test }
+    # Edge's EnableAuthNegotiatePort policy makes it ask for a ticket for an
+    # SPN no account has, so Negotiate falls back to NTLM, which the server
+    # must refuse. A machine policy, so it is set around this suite alone.
+    @{ name = 'browser-edge-ntlm'; user = 'alice'; run = "$test --mode ntlm-fallback"
+        before = {
+            if (-not (Test-Path $edgePolicy)) { $null = New-Item $edgePolicy }
+            Set-ItemProperty $edgePolicy EnableAuthNegotiatePort 1 -Type DWord
+        }
+        after = { Remove-ItemProperty $edgePolicy EnableAuthNegotiatePort -ErrorAction SilentlyContinue } }
 )
 Invoke-Suites $suites
 exit [int]($failedSuites -gt 0)

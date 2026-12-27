@@ -97,7 +97,8 @@ A successful run looks like this:
   cli01: PASS ntlm             passed=9 skipped=0 exit=0
   cli01: PASS kerberos         passed=8 skipped=0 exit=0
   ...
-  brw01: PASS browser-edge     passed=2 skipped=0 exit=0
+  brw01: PASS browser-edge     passed=4 skipped=0 exit=0
+  brw01: PASS browser-edge-ntlm passed=1 skipped=0 exit=0
 [01:55] All suites passed
 ```
 
@@ -116,6 +117,7 @@ Each suite's full log is downloaded to `results/<name>/results/<suite>.log`, in
 | `-Location` | `westus3` | The Azure region. Used by `up` and `all` only |
 | `-VmSize` | `Standard_D2as_v4` | The size of all five VMs. Used by `up` and `all` only |
 | `-Hours` | `4` | Set by `up` and `all`: how old the lab may get before `reap` deletes it |
+| `-CaptureTokens` | off | For `test`: the browser suite's server logs every Negotiate token in full, to [capture real tokens as fixtures](#capturing-real-browser-tokens). Not for routine runs |
 
 The defaults are in the `param` block at the top of `gwim-it.ps1`, and are what
 the lab is tested with. If Azure refuses the size or region, see
@@ -202,7 +204,12 @@ which the `ntlm` and `kerberos` suites do not verify.
 
 `testserver` also answers `/whoami` with the user, their domain, and the
 mechanism of the token the server received; the
-[browser suite](#the-browser-suite) checks it.
+[browser suite](#the-browser-suite) checks it. On 8446 it also returns that
+token (`-echo-token`), for the suite to replay. Every refusal's page gives the
+reason and the mechanism of the token received, such as `Authentication
+Failed: client authenticated with NTLM, not Kerberos [token: NTLM]`, and the
+server logs the same, with the mechanism, protocol and size of each token. Only
+a test server may do this: a reason can carry details of the directory.
 
 They all run as the domain account `CORP\svc-gwim`, not as the machine:
 
@@ -252,6 +259,7 @@ as each of them.
 | `multileg-when-supported` | `lnx01`, with alice's ticket | 8444 | same |
 | `multileg-off` | `lnx01`, with alice's ticket | 8445 | same |
 | `browser-edge` | `brw01`, alice, in headless Edge | 8446 | [`integration_tests/browser`](../integration_tests/browser) |
+| `browser-edge-ntlm` | `brw01`, alice, in headless Edge made to fall back to NTLM | 8446 | same |
 
 Every test in these suites talks to the lab. Two kinds of test are left out on
 purpose:
@@ -332,16 +340,26 @@ It installs Node.js (pinned, its SHA-256 checked) and `playwright-core` (pinned
 in `package-lock.json`). Playwright drives the Edge that comes with Windows; it
 downloads no browser of its own.
 
-**The suite** runs as alice through a scheduled task, like the suites on
-`cli01`. It has two tests:
+**The suites** run as alice through a scheduled task, like the suites on
+`cli01`, so Edge has her logon's Kerberos credentials. `browser-edge` runs the
+first four tests below; `browser-edge-ntlm` runs the last, alone, because it
+needs a machine policy the others must not have. Their tests:
 
 | Test | Passes when |
 |---|---|
 | `TestServerIsInLocalIntranetZone` | Windows, asked as alice, puts the server's URL in the Intranet zone |
-| `TestEdgeLogsInWithKerberos` | Headless Edge gets a 200 from `/whoami`, and the server reports user `alice`, domain `corp.gwim.test` and mechanism `Kerberos` |
+| `TestWindowsLetsEdgeSendCredentials` | As alice: the policy Windows applies to the URL for using credentials (`URLACTION_CREDENTIALS_USE`) is "automatic logon only in the Intranet zone", so Edge may send them; and each setting the lab relies on is in effect: the zone map, the logon policy, IE ESC off, no `AuthServerAllowlist`, no `AuthSchemes` without Negotiate, and no `EnableAuthNegotiatePort` |
+| `TestEdgeLogsInWithKerberos` | After alice's tickets are purged, headless Edge gets a 200 from `/whoami`; the server reports user `alice`, domain `corp.gwim.test` and mechanism `Kerberos`; and alice's logon now holds a ticket for `HTTP/web01.corp.gwim.test` whose client is `alice @ CORP.GWIM.TEST` |
+| `TestReplayedTokenIsRefused` | The token Edge just logged in with, sent again from Node.js on a new connection, is refused, and the server read it as Kerberos |
+| `TestEdgeFallbackToNTLMIsRefused` | Edge, made to fall back to NTLM, is refused, and the server reports an NTLM token. In `browser-edge-ntlm` |
+
+`TestWindowsLetsEdgeSendCredentials` asks Windows the same question Edge asks
+([`auth-policy.ps1`](../integration_tests/browser/auth-policy.ps1)), so a stale
+allow-list or leftover setting fails there, rather than passing or failing
+for a reason nobody sees.
 
 A 200 alone would not prove Kerberos: Negotiate can fall back to NTLM. So the
-test checks two things the server observed:
+login test checks what the server observed:
 
 - **The mechanism**: `testserver` decodes the token it received, looking inside
   SPNEGO at the mechanism token itself: the list of mechanisms a token
@@ -349,16 +367,67 @@ test checks two things the server observed:
 - **The domain**: a Kerberos login names the realm (`corp.gwim.test`); an NTLM
   login names the NetBIOS domain (`corp`).
 
-This server also runs without `WithNTLM`, so gwim itself refuses a login that
-ends in NTLM, and requires channel binding, so a pass shows that Edge bound its
-login to the TLS connection.
+and that the login came from this logon, now: the tickets are purged first, so
+the service ticket afterwards is one Edge got for alice during the test. This
+server also runs without `WithNTLM`, so gwim itself refuses a login that ends in
+NTLM, and requires channel binding, so a pass shows that Edge bound its login to
+the TLS connection.
 
-Edge runs with a fresh, regular profile. Playwright's usual contexts are
-InPrivate, and Edge by default sends no Windows credentials from those.
+**What must fail, fails.** The replay is sent to the same server, certificate
+and channel binding, so only the server's replay protection can stop it. For
+the NTLM fallback, `run-browser.ps1` sets Edge's `EnableAuthNegotiatePort`
+machine policy around `browser-edge-ntlm` alone (through `before` and `after`
+in `Invoke-Suites`). Edge then puts the port in the SPN, and no account has
+`HTTP/web01.corp.gwim.test:8446`, so Windows gets no ticket and Negotiate falls
+back to NTLM. Edge ignores the old `--enable-auth-negotiate-port` switch: only
+the policy works. On Windows Server 2022 the fallback is a raw NTLM message
+under the `Negotiate` scheme, not NTLM wrapped in SPNEGO, and gwim refuses it
+at the first token. NTLM wrapped in SPNEGO would be refused when its handshake
+finished, for its package; Edge keeps to HTTP/1.1 (`--disable-http2`) so that
+it could. The test accepts either refusal, as long as the server reports an
+NTLM token. This is the false green the suites guard against, made to happen,
+and the server must catch it. The test checks that the policy is set first,
+and afterwards that Windows got no ticket for the SPN with the port.
 
-After the tests, the log records `klist tickets` from the same logon, with a
-line saying whether it holds a ticket for `HTTP/web01.corp.gwim.test`. That is
-evidence only; the verdict rests on what the server saw.
+**When a test fails** it says why in its own log. The page `testserver` sends
+with a refusal gives the reason and the token's mechanism, and the test names
+the case: Edge rejected the certificate, Edge sent no credentials (the token is
+`none`), the server rejected the channel binding, Edge fell back to NTLM, or
+another refusal, with the server's words.
+
+Edge runs with a fresh, regular profile each time. Playwright's usual contexts
+are InPrivate, and Edge by default sends no Windows credentials from those.
+Node.js runs with `--use-system-ca`, so the replay trusts the lab's root as
+Windows does.
+
+At the end, the log lists alice's tickets (`klist tickets`).
+
+### Capturing real browser tokens
+
+The unit tests of `testserver`'s token decoder include tokens captured from Edge
+in this lab, in
+[`testdata/edge-tokens.txt`](../integration_tests/cmd/testserver/testdata/edge-tokens.txt):
+Edge's Kerberos login, the server's reply, and Edge's NTLM fallback, a raw NTLM
+NEGOTIATE message. `TestRealEdgeTokens` checks that the decoder classifies each
+one, and decodes each by its expected layout as well, so a decoder mistake
+cannot pass by luck. It also takes the tokens of NTLM wrapped in SPNEGO (kinds
+`ntlm-init`, `ntlm-challenge` and `ntlm-continuation`), which this lab's
+Windows does not send; `mechanism_test.go` covers that case, including a token
+that lists Kerberos first but carries NTLM, with built tokens.
+To capture new ones, for example after an Edge or Windows change:
+
+```powershell
+./gwim-it.ps1 test -CaptureTokens
+```
+
+The 8446 server then logs every token in full, and the run downloads its log to
+`results/<name>/results/web01/server-8446.log`. Lines starting
+`TestServer: client token` and `TestServer: server token` hold them; copy the
+ones you want into the fixture file, one per line as its header describes, and
+only once the lab is deleted. The lab's
+tokens are worthless once it is deleted, but they are credentials until then,
+so do not capture on a lab you keep, and run `test` again without the switch
+before sharing logs.
 
 ### Network access
 
@@ -397,11 +466,13 @@ line. In GitHub Actions it is also masked in the log.
 | `scripts/configure-web.ps1` | Starts the servers |
 | `scripts/run-windows.ps1`, `run-linux.sh` | Run the suites |
 | `scripts/run-browser.ps1` | Sets up `brw01`'s intranet zone and Node.js, checks DNS, time and TLS, and runs the browser suite |
+| `scripts/collect-logs.ps1` | Uploads `web01`'s server logs after the suites |
 | `scripts/cloud-init.yaml` | Installs `kinit` and `jq` on `lnx01` |
 
 The browser test itself is in
-[`integration_tests/browser`](../integration_tests/browser): `edge-login.mjs`
-and the `package.json` and lock file that pin Playwright.
+[`integration_tests/browser`](../integration_tests/browser): `edge-login.mjs`,
+`auth-policy.ps1`, which it runs to ask Windows about credentials, and the
+`package.json` and lock file that pin Playwright.
 
 ### Running scripts on the VMs
 
@@ -448,8 +519,10 @@ own VM could be cut off before reporting its result.
    ones.
 3. Run `run-windows.ps1`, `run-linux.sh` and `run-browser.ps1` at the same
    time.
-4. Download the logs to `results/<name>/results/<suite>.log`.
-5. Fail if any suite failed.
+4. Upload `web01`'s server logs with `collect-logs.ps1`.
+5. Download the logs to `results/<name>/results/<suite>.log`, and the server
+   logs to `results/<name>/results/web01/`.
+6. Fail if any suite failed.
 
 `test` uses the state file that `up` saved, so run both from the same folder on
 the same computer.
@@ -608,7 +681,7 @@ tests.
 | `directory-*` | Add a `Test...` function to `integration_tests/directory`. It runs once for each login user |
 | `multileg-*` | Add a `Test...` function to `integration_tests/krb5multileg`, in a file tagged `integration`. It runs in all three binding modes. A test that needs no server belongs in an untagged file instead, and its name goes in the `offline` list in `run-linux.sh` |
 | `ntlm`, `kerberos` | Write the function in `harness_test.go`, then add a `t.Run` line for it to `TestAuthn` in `main_test.go`: in the matching `case`, or above the `switch` for both |
-| `browser-edge` | Add an `await test('TestName', async (log) => { ... })` block to `integration_tests/browser/edge-login.mjs`. Throw to fail. Launch Edge as `TestEdgeLogsInWithKerberos` does |
+| `browser-edge` | Add an `await test('TestName', async (log) => { ... })` block to `integration_tests/browser/edge-login.mjs`. Call `fail(message)` to fail. Open a page in Edge with `edgeGet(log, url)`, and explain a refusal with `diagnose(status, body)`. A test that needs other machine settings gets its own `--mode` and suite, as `browser-edge-ntlm` does |
 
 Then run `./gwim-it.ps1 test`.
 
@@ -773,14 +846,20 @@ For a new server program, make three more changes:
 | `up` failed partway, or was interrupted | The lab still costs money. Run `down`: it also stops a deployment that is still running. See [Interrupted runs](#interrupted-runs) |
 | `... is already being deleted; waiting` | An earlier teardown was interrupted after it asked Azure to delete the group. `down` waits for that deletion to finish |
 | `browser-edge`: `TestServerIsInLocalIntranetZone` fails | The zone mapping did not apply for alice. Check `ZoneMap\Domains\gwim.test` under the policy key on `brw01`, and that the machine's `ZoneMap` value `IEHarden` is 0. Do not check the zone from Run Command: as `SYSTEM` every site is in the Internet zone |
-| `browser-edge`: `/whoami answered 401` | Edge sent no credentials, or the server refused them. If the zone test passed, read `server-8446.log` on `web01`: `testserver` logs why it refused each request. The first 401 of every login, the challenge, is expected there |
-| `browser-edge`: mechanism `NTLM`, or domain `corp` | Edge fell back to NTLM: usually no ticket for `HTTP/web01.corp.gwim.test`. The `klist` lines at the end of the log say whether alice holds one. Check the SPN on `svc-gwim`, and DNS on `brw01` |
+| `browser-edge`: `TestWindowsLetsEdgeSendCredentials` fails | The log names the setting that is not in effect for alice. `credentialsPolicy` other than `131072` (`0x20000`) means the zone's logon policy is not the lab's |
+| `browser-edge`: `Edge sent no credentials` | The server got no token. If the two policy tests passed, Edge did not try: check `results/<name>/results/web01/server-8446.log` |
+| `browser-edge`: `the server rejected the channel binding` | Edge's binding did not match the server's certificate. The server's reason is in the message |
+| `browser-edge`: `Edge fell back to NTLM`, or domain `corp` | Usually no ticket for `HTTP/web01.corp.gwim.test`. The `klist` lines at the end of the log list alice's tickets. Check the SPN on `svc-gwim`, and DNS on `brw01` |
+| `browser-edge`: `TestReplayedTokenIsRefused` fails with `accepted a replayed Kerberos token` | A real finding: the server accepted the same login twice. Do not loosen the test |
+| `browser-edge-ntlm`: `the Kerberos-only server accepted Edge's login` | Edge did not put the port in the SPN, so it got its usual ticket. The test checks that the policy is set; if it is, Edge no longer honours it |
+| `browser-edge-ntlm`: `Windows got a ticket for HTTP/...:8446` | Some account has the SPN with the port, so Windows did not need to fall back |
 | `browser-edge`: `ERR_CERT_AUTHORITY_INVALID` | `brw01` does not trust the lab's root; `join.ps1` installs it. Rebuild the lab |
 | `run-browser.ps1` fails downloading Node.js or running `npm ci` | `brw01` reaches nodejs.org and the npm registry through the NAT gateway. Run `test` again; a checksum mismatch means the download was not the pinned file |
 | `dc01: WARNING: ... No static IP addresses were found on this computer`, while the forest is created | Expected, and harmless. Each VM's address is fixed on its Azure network interface (in `infra/lab.bicep`), and Azure's DHCP always hands out that address; Windows checks only its own adapter settings, so it cannot tell. Do not set a static address inside Windows: on an Azure VM that can cut it off from the network, and with it Run Command |
 
-**Logs.** Test logs are in `results/<name>/results/`. Server logs stay on
-`web01`, named by port: `server-8446.log` is the server the browser suite uses. To read one while the lab is up:
+**Logs.** Test logs are in `results/<name>/results/`, and the server logs, named
+by port, in `results/<name>/results/web01/`: `server-8446.log` is the server
+the browser suite uses. To read one on `web01` while the lab is up:
 
 ```powershell
 az vm run-command invoke -g gwim-it-dev -n web01 --command-id RunPowerShellScript `

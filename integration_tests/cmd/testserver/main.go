@@ -12,6 +12,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -32,6 +33,8 @@ func main() {
 	useNTLM := flag.Bool("use-ntlm", true, "Use NTLM if true, otherwise Kerberos")
 	certSubject := flag.String("cert-subject", "", "Serve the LocalMachine store's certificate with this exact name, which a browser can verify, instead of a self-signed one")
 	binding := flag.String("channel-binding", "off", "off, when-supported or required. The integration client sends no channel bindings, so it needs off")
+	echoToken := flag.Bool("echo-token", false, "Return the token that authenticated a /whoami request, so a test can replay it. Lab only")
+	logTokens := flag.Bool("log-tokens", false, "Log every Negotiate token in full, the server's included, to capture test fixtures. Lab only")
 	flag.Parse()
 
 	var bindingMode gwim.ChannelBindingMode
@@ -62,16 +65,23 @@ func main() {
 			return
 		}
 		domain, _ := gwim.UserDomain(r)
-		mechanism := recordedMechanism(r)
-		fmt.Fprintf(os.Stderr, "TestServer: whoami %s, domain %s, mechanism %s\n", username, domain, mechanism)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]string{
+		seen := requestObserved(r)
+		fmt.Fprintf(os.Stderr, "TestServer: whoami %s, domain %s, mechanism %s\n", username, domain, seen.mechanism)
+		reply := map[string]string{
 			"user":       username,
 			"domain":     domain,
-			"mechanism":  mechanism,
+			"mechanism":  seen.mechanism,
 			"serverMode": serverMode,
-		})
+			"proto":      r.Proto,
+		}
+		// The client already holds this token; it comes back so that the
+		// test can send it again and check that the server refuses it.
+		if *echoToken && seen.token != nil {
+			reply["token"] = base64.StdEncoding.EncodeToString(seen.token)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(reply)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if username, ok := gwim.User(r); ok {
@@ -111,7 +121,7 @@ func main() {
 	}
 	server := &http.Server{
 		Addr:      *addr,
-		Handler:   recordMechanism(sspiProvider.Middleware(mux)),
+		Handler:   observeTokens(sspiProvider.Middleware(mux), *logTokens),
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 	}
 
@@ -149,13 +159,16 @@ func main() {
 	fmt.Println("Server exiting")
 }
 
-// logged answers as gwim's default handler does, and logs why: the defaults
-// log nothing, and a refused login, such as a browser's, is otherwise a bare
-// 401 with no reason anywhere.
-func logged(status int, body string) gwim.AuthErrorHandler {
+// logged answers with the status gwim's default handler uses, and logs why.
+// The page also gives the reason and the mechanism of the token the server
+// received, so that a browser test can say why it was refused without the
+// server's log. Only a test server may do that: the reason can carry details
+// of the directory and the server.
+func logged(status int, title string) gwim.AuthErrorHandler {
 	return func(w http.ResponseWriter, r *http.Request, err error) {
-		fmt.Fprintf(os.Stderr, "TestServer: %s %s from %s: %d: %v\n", r.Method, r.URL.Path, r.RemoteAddr, status, err)
-		http.Error(w, body, status)
+		mechanism := recordedMechanism(r)
+		fmt.Fprintf(os.Stderr, "TestServer: %s %s %s from %s: %d: %v [token: %s]\n", r.Proto, r.Method, r.URL.Path, r.RemoteAddr, status, err, mechanism)
+		http.Error(w, fmt.Sprintf("%s: %v [token: %s]", title, err, mechanism), status)
 	}
 }
 
