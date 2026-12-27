@@ -384,10 +384,12 @@ func negotiateAuthn(serverCreds *sspi.Credentials, cp contextProvider, sessions 
 			return nil
 		}
 		acceptFlags := srvOpts.ChannelBinding.acceptFlags()
-		if len(cbt) == 0 && scheme == negotiate {
-			// With binding off a Negotiate context has always asked for
-			// the connection alone, and an NTLM-scheme one for replay
-			// detection too.
+		if len(cbt) == 0 && !accepted.allowsNTLM() {
+			// With binding off a Kerberos-only context asks for the
+			// connection alone, as it always has: Kerberos detects replays
+			// in any case. A context that may settle on NTLM - under either
+			// scheme, since Negotiate can carry raw NTLM - keeps replay
+			// detection.
 			acceptFlags = uint32(sspi.ASC_REQ_CONNECTION)
 		}
 

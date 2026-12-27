@@ -179,7 +179,7 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 		rawNTLM bool
 		refusal error
 	}
-	run := func(t *testing.T, accepted AcceptedPackages) (result, error) {
+	run := func(t *testing.T, accepted AcceptedPackages, mode ChannelBindingMode) (result, error) {
 		var n atomic.Int32
 		var mu sync.Mutex
 		var res result
@@ -198,7 +198,7 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 				inner(w, r, err)
 			}
 		}
-		mw := negotiateAuthn(serverCreds, &defaultContextProvider{}, cache.New(time.Minute, 2*time.Minute), accepted, handlers, ServerAuthOptions{ChannelBinding: ChannelBindingRequired})
+		mw := negotiateAuthn(serverCreds, &defaultContextProvider{}, cache.New(time.Minute, 2*time.Minute), accepted, handlers, ServerAuthOptions{ChannelBinding: mode})
 		inner := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			u, _ := r.Context().Value(ContextKeyUsername).(string)
 			d, _ := r.Context().Value(ContextKeyUserDomain).(string)
@@ -215,7 +215,7 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 			}
 			inner.ServeHTTP(w, r)
 		})
-		url, tr := bindingServer(t, cert, true, true, counting)
+		url, tr := bindingServer(t, cert, true, mode != ChannelBindingOff, counting)
 		ct := &ClientTransport{base: tr, provider: &spnegoProvider{creds: clientCreds, spn: "HTTP/127.0.0.1"}, target: "HTTP/127.0.0.1", verifyMutual: true, bindConn: true}
 		resp, err := (&http.Client{Transport: ct}).Get(url)
 		mu.Lock()
@@ -235,20 +235,28 @@ func TestKerberosAuthn_RealMultiLegLoopback(t *testing.T) {
 		t.Skipf("Negotiate settles on %s on this loopback, not NTLM; the multi-leg path is not exercised", pkg)
 	}
 
-	t.Run("NTLMAllowed", func(t *testing.T) {
-		res, err := run(t, KerberosOrNTLM)
-		if err != nil {
-			t.Fatalf("request failed: %v", err)
+	// With binding off the NTLM-capable context asks SSPI for replay
+	// detection rather than leaning on the binding; both must complete.
+	for _, mode := range []ChannelBindingMode{ChannelBindingRequired, ChannelBindingOff} {
+		name := "NTLMAllowed"
+		if mode == ChannelBindingOff {
+			name += "_BindingOff"
 		}
-		if res.status != http.StatusOK || res.user == `\` || res.user == "" {
-			t.Fatalf("status %d, user %q; want 200 with an identity", res.status, res.user)
-		}
-		if res.legs < 2 {
-			t.Errorf("%d authenticated legs, want the multi-leg handshake", res.legs)
-		}
-	})
+		t.Run(name, func(t *testing.T) {
+			res, err := run(t, KerberosOrNTLM, mode)
+			if err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			if res.status != http.StatusOK || res.user == `\` || res.user == "" {
+				t.Fatalf("status %d, user %q; want 200 with an identity", res.status, res.user)
+			}
+			if res.legs < 2 {
+				t.Errorf("%d authenticated legs, want the multi-leg handshake", res.legs)
+			}
+		})
+	}
 	t.Run("KerberosRequired", func(t *testing.T) {
-		res, err := run(t, KerberosOnly)
+		res, err := run(t, KerberosOnly, ChannelBindingRequired)
 		if err == nil && res.status != http.StatusUnauthorized {
 			t.Fatalf("status %d, want 401 for a %s handshake", res.status, pkg)
 		}

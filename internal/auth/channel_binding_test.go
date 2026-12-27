@@ -341,18 +341,23 @@ func TestChannelBinding_PassedToProviders(t *testing.T) {
 			t.Errorf("Kerberos mode %d: context released %d times, want 1", tt.mode, kp.context.releases)
 		}
 
-		nctx := &mockNtlmServerContext{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}
-		np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{nctx}}
-		rr = httptest.NewRecorder()
-		negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: tt.mode})(ok).ServeHTTP(rr, newReq("NTLM"))
-		if rr.Code != http.StatusOK {
-			t.Errorf("NTLM mode %d: status %d", tt.mode, rr.Code)
-		}
-		if tt.wantBound != bytes.Equal(nctx.cbt, wantCBT) || (!tt.wantBound && nctx.cbt != nil) {
-			t.Errorf("NTLM mode %d: context got %d bytes of bindings", tt.mode, len(nctx.cbt))
-		}
-		if np.flags != tt.wantFlags {
-			t.Errorf("NTLM mode %d: flags = %#x, want %#x", tt.mode, np.flags, tt.wantFlags)
+		// With NTLM allowed, every context may settle on NTLM, so each keeps
+		// replay detection even with binding off: under the NTLM scheme, and
+		// under Negotiate, which can carry raw NTLM or NTLM inside SPNEGO.
+		for _, scheme := range []string{ntlmScheme, negotiate} {
+			nctx := &mockNtlmServerContext{username: `CORP\alice`, updateErrs: []error{sspi.SEC_E_OK}}
+			np := &mockNtlmProvider{contexts: []*mockNtlmServerContext{nctx}}
+			rr = httptest.NewRecorder()
+			negotiateAuthn(nil, np, cache.New(time.Minute, time.Minute), KerberosOrNTLM, DefaultAuthErrorHandlers(), ServerAuthOptions{ChannelBinding: tt.mode})(ok).ServeHTTP(rr, newReq(scheme))
+			if rr.Code != http.StatusOK {
+				t.Errorf("KerberosOrNTLM, %s scheme, mode %d: status %d", scheme, tt.mode, rr.Code)
+			}
+			if tt.wantBound != bytes.Equal(nctx.cbt, wantCBT) || (!tt.wantBound && nctx.cbt != nil) {
+				t.Errorf("KerberosOrNTLM, %s scheme, mode %d: context got %d bytes of bindings", scheme, tt.mode, len(nctx.cbt))
+			}
+			if np.flags != tt.wantFlags {
+				t.Errorf("KerberosOrNTLM, %s scheme, mode %d: flags = %#x, want %#x", scheme, tt.mode, np.flags, tt.wantFlags)
+			}
 		}
 	}
 }
