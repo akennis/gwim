@@ -122,7 +122,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Failed to load the certificate %q: %v", *certSubject, err)
 		}
-		tlsConfig.GetCertificate = logServedCertificate(getCert)
+		tlsConfig.GetCertificate = logServedCertificate(getCert, os.Stderr)
 		certCloser = closer
 	case *certSubject != "":
 		source, err := gwim.GetWin32CertExact(*certSubject, gwim.CertStoreLocalMachine)
@@ -234,33 +234,39 @@ func selfSignedCert() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-// logServedCertificate logs, once per change, which certificate getCert
+// logServedCertificate logs to w, once per change, which certificate getCert
 // serves: its thumbprint as Windows shows it, its expiry, and the time of the
-// first handshake that got it. gwim refreshes
-// the certificate silently, so this is how the lab's server log shows when a
-// rotation happened.
-func logServedCertificate(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+// first handshake that got it. gwim refreshes the certificate silently, so
+// this is how the lab's server log shows when a rotation happened.
+//
+// Getting the certificate, comparing it with the last one and logging it
+// happen under one lock. Otherwise two handshakes racing across a rotation
+// could record their certificates out of order and log the old certificate
+// again after the new one, a reverse change that never happened, which
+// rotate-certs.ps1 would rightly fail. getCert only reads gwim's cache, so
+// holding the lock across it costs a test server nothing.
+func logServedCertificate(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error), w io.Writer) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	var (
 		mu   sync.Mutex
 		last string
 	)
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		cert, err := getCert(hello)
 		if err != nil || cert == nil || len(cert.Certificate) == 0 {
 			return cert, err
 		}
 		thumbprint := strings.ToUpper(fmt.Sprintf("%x", sha1.Sum(cert.Certificate[0])))
-		mu.Lock()
-		changed := thumbprint != last
-		last = thumbprint
-		mu.Unlock()
-		if changed {
-			expiry := "unknown"
-			if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
-				expiry = leaf.NotAfter.UTC().Format(time.RFC3339)
-			}
-			fmt.Fprintf(os.Stderr, "TestServer: serving certificate %s, expires %s, from %s\n", thumbprint, expiry, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+		if thumbprint == last {
+			return cert, nil
 		}
+		last = thumbprint
+		expiry := "unknown"
+		if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+			expiry = leaf.NotAfter.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(w, "TestServer: serving certificate %s, expires %s, from %s\n", thumbprint, expiry, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
 		return cert, nil
 	}
 }
