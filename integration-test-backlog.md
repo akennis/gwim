@@ -26,6 +26,7 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 | `WithLDAPRejectUnknownUsers`, refusing | `directory-erin` (403) |
 | Client: `NewNegotiateTransport` with mutual authentication and channel binding | `directory-*` `TestLogin` |
 | Certificate from the LocalMachine store, exact match | `min-win-server` start-up on `web01` |
+| `GetCertificateFuncExact` renewal in a running server, with `required` binding before, during and after; a locked renewal key and a decoy skipped | `certrotation` (8447) |
 
 ---
 
@@ -234,7 +235,8 @@ Status values: `todo`, `doing`, `done`, `blocked`.
 ## 5. Certificates
 
 ### IT-5.1 Certificate renewal while the server runs
-- **Status:** todo · **Lab change:** small (a step that adds a renewed
+- **Status:** done: the `certrotation` suite, with `rotate-certs.ps1` on
+  `web01` (see `docs/azure-testing.md`). · **Lab change:** small (a step that adds a renewed
   certificate to `web01`'s store)
 - **What:** add a renewed certificate for `web01` with a later expiry. Check that
   the server starts serving it (`GetCertificateFunc` refresh) and that logins

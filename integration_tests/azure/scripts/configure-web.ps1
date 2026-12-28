@@ -13,10 +13,7 @@ $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -eq "CN=$webF
 if (-not $cert) {
     $cert = Import-PfxCertificate -FilePath (Get-Blob 'pki/web01.pfx') -Password $labPassword -CertStoreLocation Cert:\LocalMachine\My
 }
-$key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-$keyFile = "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)"
-$null = icacls $keyFile /grant "$($lab.netbios)\$($lab.serviceAccount):R"
-if ($LASTEXITCODE) { throw "cannot grant the service account access to $keyFile" }
+Grant-KeyAccess $cert $lab.serviceAccount
 
 $null = icacls "$work\logs" /grant 'Users:(OI)(CI)M'
 $null = Get-Blob 'bin/testserver.exe'
@@ -37,8 +34,14 @@ $servers = @(
 )
 
 $ports = [int[]]$servers.port
-if (-not (Get-NetFirewallRule -DisplayName 'gwim lab' -ErrorAction SilentlyContinue)) {
-    $null = New-NetFirewallRule -DisplayName 'gwim lab' -Direction Inbound -Protocol TCP -LocalPort $ports -Action Allow
+# 8447 is the certificate rotation server, which rotate-certs.ps1 starts for
+# each run. Set every time, so a lab made before a port was added gets it.
+$open = $ports + 8447
+$rule = Get-NetFirewallRule -DisplayName 'gwim lab' -ErrorAction SilentlyContinue
+if ($rule) {
+    $rule | Set-NetFirewallRule -LocalPort $open
+} else {
+    $null = New-NetFirewallRule -DisplayName 'gwim lab' -Direction Inbound -Protocol TCP -LocalPort $open -Action Allow
 }
 foreach ($s in $servers) { Start-AsDomainUser "server-$($s.port)" $lab.serviceAccount $s.run }
 try {

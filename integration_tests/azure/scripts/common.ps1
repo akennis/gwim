@@ -1,5 +1,5 @@
 # Prepended by gwim-it.ps1 to every Windows script, after "param([string]$Config)".
-# $Config is base64 JSON: containerUrl, sas, password, dcIp, webIp and logTokens.
+# $Config is base64 JSON: containerUrl, sas, password, dcIp, webIp, logTokens and runId.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 trap {
@@ -45,6 +45,16 @@ $webFqdn = "web01.$($lab.domain)"
 $domainDN = ($lab.domain.Split('.') | ForEach-Object { "DC=$_" }) -join ','
 $usersDN = "OU=$($lab.usersOU),$domainDN"
 
+# Lets a domain account read the private key of a LocalMachine certificate,
+# which only SYSTEM and administrators can when it is imported or made. The
+# key must be a CNG one, as every lab key is.
+function Grant-KeyAccess($Cert, [string]$Sam) {
+    $key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($Cert)
+    $keyFile = "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)"
+    $null = icacls $keyFile /grant "$($lab.netbios)\${Sam}:R"
+    if ($LASTEXITCODE) { throw "cannot grant $Sam access to $keyFile" }
+}
+
 # Runs a command line as a domain account, in a batch logon of its own. That
 # logon holds the account's real Kerberos credentials, which is what gwim uses.
 function Start-AsDomainUser([string]$Name, [string]$Sam, [string]$CommandLine) {
@@ -72,8 +82,9 @@ function Start-AsDomainUser([string]$Name, [string]$Sam, [string]$CommandLine) {
 
 # Runs each suite (name, user, run) as its user, one at a time, uploads its log
 # to results/, and prints one line for it. A suite may also have before and
-# after: script blocks run as SYSTEM around it, after even if it fails. Sets $failedSuites to how many
-# failed: a return value would take in everything it prints.
+# after: script blocks run as SYSTEM around it, after even if it fails; and
+# timeout: the seconds it may take, 300 if not given. Sets $failedSuites to
+# how many failed: a return value would take in everything it prints.
 #
 # A suite passes only with exit code 0, at least one passed test and no skipped
 # one. The Kerberos tests skip themselves when there is no ticket; in this lab
@@ -88,7 +99,8 @@ function Invoke-Suites([object[]]$Suites) {
         try {
             if ($s.before) { & $s.before }
             Start-AsDomainUser $s.name $s.user $s.run
-            Wait-Until $s.name -Seconds 300 { Get-Content "$work\logs\$($s.name).exit" }
+            $limit = if ($s.timeout) { $s.timeout } else { 300 }
+            Wait-Until $s.name -Seconds $limit { Get-Content "$work\logs\$($s.name).exit" }
             $code = "$(Get-Content "$work\logs\$($s.name).exit")".Trim()
         } catch {
             Stop-ScheduledTask -TaskName $s.name -ErrorAction SilentlyContinue

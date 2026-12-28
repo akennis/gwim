@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -16,12 +17,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +39,7 @@ func main() {
 	binding := flag.String("channel-binding", "off", "off, when-supported or required. The integration client sends no channel bindings, so it needs off")
 	echoToken := flag.Bool("echo-token", false, "Return the token that authenticated a /whoami request, so a test can replay it. Lab only")
 	logTokens := flag.Bool("log-tokens", false, "Log every Negotiate token in full, the server's included, to capture test fixtures. Lab only")
+	certRefreshRetry := flag.Duration("cert-refresh-retry", 0, "With -cert-subject: serve the certificate through GetCertificateFuncExact, which renews it from the store when it is within gwim.DefaultRefreshThreshold of expiry, trying at most once per this interval. 0 loads it once at startup")
 	flag.Parse()
 
 	var bindingMode gwim.ChannelBindingMode
@@ -109,20 +114,35 @@ func main() {
 	// gwim authenticates only over TLS. Without -cert-subject the
 	// certificate is made for this run; the integration client does not
 	// verify it.
-	var cert tls.Certificate
-	if *certSubject != "" {
+	tlsConfig := &tls.Config{}
+	var certCloser io.Closer
+	switch {
+	case *certSubject != "" && *certRefreshRetry > 0:
+		getCert, closer, err := gwim.GetCertificateFuncExact(*certSubject, gwim.CertStoreLocalMachine, gwim.DefaultRefreshThreshold, *certRefreshRetry)
+		if err != nil {
+			log.Fatalf("Failed to load the certificate %q: %v", *certSubject, err)
+		}
+		tlsConfig.GetCertificate = logServedCertificate(getCert)
+		certCloser = closer
+	case *certSubject != "":
 		source, err := gwim.GetWin32CertExact(*certSubject, gwim.CertStoreLocalMachine)
 		if err != nil {
 			log.Fatalf("Failed to load the certificate %q: %v", *certSubject, err)
 		}
-		cert = source.Certificate
-	} else if cert, err = selfSignedCert(); err != nil {
-		log.Fatalf("Failed to create a certificate: %v", err)
+		tlsConfig.Certificates = []tls.Certificate{source.Certificate}
+	case *certRefreshRetry > 0:
+		log.Fatalf("-cert-refresh-retry needs -cert-subject")
+	default:
+		cert, err := selfSignedCert()
+		if err != nil {
+			log.Fatalf("Failed to create a certificate: %v", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 	server := &http.Server{
 		Addr:      *addr,
 		Handler:   observeTokens(sspiProvider.Middleware(mux), *logTokens),
-		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		TLSConfig: tlsConfig,
 	}
 
 	if err := gwim.ConfigureServer(server, sspiProvider); err != nil {
@@ -154,6 +174,11 @@ func main() {
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
 		log.Fatalf("Server forced to shutdown: %v", err)
+	}
+	if certCloser != nil {
+		if err := certCloser.Close(); err != nil {
+			log.Printf("Failed to release the certificate: %v", err)
+		}
 	}
 
 	fmt.Println("Server exiting")
@@ -207,4 +232,35 @@ func selfSignedCert() (tls.Certificate, error) {
 		return tls.Certificate{}, err
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+}
+
+// logServedCertificate logs, once per change, which certificate getCert
+// serves: its thumbprint as Windows shows it, its expiry, and the time of the
+// first handshake that got it. gwim refreshes
+// the certificate silently, so this is how the lab's server log shows when a
+// rotation happened.
+func logServedCertificate(getCert func(*tls.ClientHelloInfo) (*tls.Certificate, error)) func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	var (
+		mu   sync.Mutex
+		last string
+	)
+	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		cert, err := getCert(hello)
+		if err != nil || cert == nil || len(cert.Certificate) == 0 {
+			return cert, err
+		}
+		thumbprint := strings.ToUpper(fmt.Sprintf("%x", sha1.Sum(cert.Certificate[0])))
+		mu.Lock()
+		changed := thumbprint != last
+		last = thumbprint
+		mu.Unlock()
+		if changed {
+			expiry := "unknown"
+			if leaf, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+				expiry = leaf.NotAfter.UTC().Format(time.RFC3339)
+			}
+			fmt.Fprintf(os.Stderr, "TestServer: serving certificate %s, expires %s, from %s\n", thumbprint, expiry, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"))
+		}
+		return cert, nil
+	}
 }
