@@ -186,6 +186,9 @@ Edge, and needs no client licences, which a Windows 11 image in Azure would.
 ### The servers on web01
 
 Six servers run side by side, so no test has to restart one in another mode.
+A seventh, on 8447, belongs to the
+[certificate rotation suite](#the-certificate-rotation-suite), which starts it
+itself for each run.
 
 | Port | Program | Authentication | Channel binding | LDAP |
 |---|---|---|---|---|
@@ -195,6 +198,7 @@ Six servers run side by side, so no test has to restart one in another mode.
 | 8444 | `min-win-server` | Kerberos | when supported | yes |
 | 8445 | `min-win-server` | Kerberos | off | yes |
 | 8446 | `testserver` | Kerberos | required | no |
+| 8447 | `testserver`, renewing its certificate | Kerberos | required | no |
 
 All six serve HTTPS only, because gwim refuses to authenticate over plain
 HTTP. `min-win-server`, and `testserver` on 8446, use `web01`'s certificate
@@ -229,6 +233,10 @@ verifies TLS properly.
 keys from the older CryptoAPI providers, and `svc-gwim` is given read access to
 it.
 
+The rotation suite does not use this root: `dc01` deletes its key once `up`
+has made the certificates. `rotate-certs.ps1` makes a root of its own on
+`web01` for each run instead.
+
 ### Accounts and groups
 
 All test accounts are defined in
@@ -260,6 +268,7 @@ as each of them.
 | `multileg-off` | `lnx01`, with alice's ticket | 8445 | same |
 | `browser-edge` | `brw01`, alice, in headless Edge | 8446 | [`integration_tests/browser`](../integration_tests/browser) |
 | `browser-edge-ntlm` | `brw01`, alice, in headless Edge made to fall back to NTLM | 8446 | same |
+| `certrotation` | `cli01`, alice, with `rotate-certs.ps1` on `web01` | 8447 | [`integration_tests/certrotation`](../integration_tests/certrotation) |
 
 Every test in these suites talks to the lab. Two kinds of test are left out on
 purpose:
@@ -275,6 +284,37 @@ purpose:
 
 [`integration-test-backlog.md`](../integration-test-backlog.md) lists what the
 suites do not cover yet.
+
+### The certificate rotation suite
+
+`certrotation` checks that a running server moves to a renewed certificate on
+its own, through `GetCertificateFuncExact`, and that Kerberos logins with
+channel binding `required` keep working through the change and after the old
+certificate expires. It needs two machines: the logins must come from `cli01`,
+because Windows falls back to NTLM on loopback, but the certificate store that
+changes is `web01`'s. So it has two halves, which take turns by leaving marker
+blobs in `rotation/<runId>/` in the lab's storage container:
+
+| Step | `web01` (`rotate-certs.ps1`) | `cli01` (`certrotation.test.exe`) |
+|---|---|---|
+| 1 | Makes a throwaway root, trusted on `web01` only, and three certificates named `gwim-rotation`: the old one, expiring in 6 minutes; the renewal, in 30 days; and a decoy for client authentication only, in 31 days. Starts `testserver -cert-refresh-retry 10s` on 8447 with the old one. | |
+| 2 | | New connections get the old certificate, and a login binds to it. Opens a connection to keep. |
+| 3 | Adds the renewal, with a key `svc-gwim` cannot read, and the decoy. | For 4 retry intervals, new connections still get the old certificate. |
+| 4 | Lets `svc-gwim` read the renewal's key. | New connections move to the renewal within about 30 seconds, never get the decoy, and never go back. Logins bind to the renewal; a login on the kept connection still binds to the old certificate. |
+| 5 | | A minute after the old certificate expires, logins still work. |
+| 6 | Deletes the old certificate. | Logins still work. |
+| 7 | Checks that the server process never restarted, and that its log shows exactly two certificates served: the old one, then the renewal. | |
+
+The old certificate is inside gwim's default 7-day refresh window from the
+start, so only the retry interval is shortened. The certificates have a name
+of their own so that the lab's other servers, which look up `web01`'s name and
+take the certificate that expires last, never pick them up. The client checks
+each certificate by thumbprint and against the run's root, not by host name.
+
+Either half leaves an `abort-*` marker when it fails, so the other stops at
+once. The suite adds about 8 minutes to `cli01`'s run. `web01`'s half also
+logs the server's handle count before and after step 3, where each refresh
+finds the old certificate again; a steady rise there would mean a leak.
 
 A directory suite does two kinds of check. It calls `LDAPProvider` directly for
 every account, including those that cannot log in. Then it logs in to the server
@@ -517,8 +557,8 @@ own VM could be cut off before reporting its result.
 1. Rebuild and upload every binary, `directory.json` and the browser test.
 2. Run `configure-web.ps1` again. It stops the old servers and starts the new
    ones.
-3. Run `run-windows.ps1`, `run-linux.sh` and `run-browser.ps1` at the same
-   time.
+3. Run `run-windows.ps1`, `run-linux.sh`, `run-browser.ps1` and
+   `rotate-certs.ps1` (on `web01`) at the same time.
 4. Upload `web01`'s server logs with `collect-logs.ps1`.
 5. Download the logs to `results/<name>/results/<suite>.log`, and the server
    logs to `results/<name>/results/web01/`.

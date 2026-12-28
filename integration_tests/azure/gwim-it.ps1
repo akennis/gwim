@@ -143,6 +143,7 @@ function Build-Binaries([string]$Out) {
         @{ os = 'windows'; dir = '.'; out = 'min-win-server.exe'; pkg = './examples/min-win-server'; go = 'build', '-o' }
         @{ os = 'windows'; dir = '.'; out = 'integration.test.exe'; pkg = './integration_tests'; go = $integration }
         @{ os = 'windows'; dir = '.'; out = 'directory.test.exe'; pkg = './integration_tests/directory'; go = $integration }
+        @{ os = 'windows'; dir = '.'; out = 'certrotation.test.exe'; pkg = './integration_tests/certrotation'; go = $integration }
         @{ os = 'linux'; dir = 'integration_tests/krb5multileg'; out = 'krb5multileg.test'; pkg = '.'; go = $integration }
     )
     $saved = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
@@ -173,8 +174,9 @@ function Publish-Binaries {
     $null = Az storage blob upload-batch -d lab -s "$stateDir/$Name" --overwrite
 }
 
-# What every VM script receives: a two-hour SAS, the lab's password and the
-# addresses of dc01 and web01.
+# What every VM script receives: a two-hour SAS, the lab's password, the
+# addresses of dc01 and web01, and an ID for this run, which keeps the
+# rotation suite's markers apart from an earlier run's.
 function New-Config($State) {
     $expiry = (Get-Date).ToUniversalTime().AddHours(2).ToString("yyyy-MM-dd'T'HH:mm'Z'")
     $sas = Az storage container generate-sas -n lab --permissions rcw --https-only --expiry $expiry -o tsv
@@ -185,6 +187,7 @@ function New-Config($State) {
         dcIp         = $dcIp
         webIp        = $webIp
         logTokens    = [bool]$CaptureTokens
+        runId        = '{0:yyyyMMdd-HHmmss}-{1}' -f (Get-Date).ToUniversalTime(), (Get-Random -Maximum 100000)
     } | ConvertTo-Json -Compress
     [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
 }
@@ -253,10 +256,12 @@ function Invoke-Test([switch]$Fresh) {
     }
 
     Step 'Running the suites'
+    # rotate-certs.ps1 is web01's half of cli01's certrotation suite.
     $jobs = @(
         Start-VmScript $state cli01 run-windows.ps1 $config 45
         Start-VmScript $state lnx01 run-linux.sh $config 30
         Start-VmScript $state brw01 run-browser.ps1 $config 30
+        Start-VmScript $state web01 rotate-certs.ps1 $config 30
     )
     $results = @($jobs | ForEach-Object { Wait-VmScript $_ })
     # The servers' side of each login, kept with the test logs. A failure
